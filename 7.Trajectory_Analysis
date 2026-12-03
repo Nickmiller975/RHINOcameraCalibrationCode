@@ -1,0 +1,793 @@
+
+# -*- coding: utf-8 -*-
+"""
+07_triangulate_bollard_3d.py
+
+PURPOSE:
+Reconstruct the 3D trajectory of the moving transmitter bollard
+using synchronised observations from two cameras.
+
+TARGET:
+ArUco marker ID 11
+
+INPUT:
+- Camera 1 calibration
+- Camera 2 calibration
+- Camera 1 pose
+- Camera 2 pose
+- Camera 1 marker tracking CSV
+- Camera 2 marker tracking CSV
+
+OUTPUT:
+- bollard_3d_trajectory.csv
+- bollard_3d_trajectory.png
+- bollard_position_vs_time.png
+- reconstruction_summary.txt
+"""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+# ============================================================
+# 1. FILE LOCATIONS
+# ============================================================
+
+PROJECT_DIR = Path(
+    r"C:\Users\jpmil\OneDrive\Documents\4th Year\mvus-master"
+)
+
+CAM1_FOLDER = Path(
+    r"C:\Users\jpmil\OneDrive\Documents\4th Year"
+    r"\calibration_checkerboard_images"
+    r"\calibration_images_camera1"
+)
+
+CAM2_FOLDER = Path(
+    r"C:\Users\jpmil\OneDrive\Documents\4th Year"
+    r"\calibration_checkerboard_images"
+    r"\calibration_images_camera2"
+)
+
+CAM1_CALIBRATION = PROJECT_DIR / "camera1_calibration.npz"
+CAM2_CALIBRATION = PROJECT_DIR / "camera2_calibration.npz"
+
+POSE_1 = PROJECT_DIR / "camera1_pose.npz"
+POSE_2 = PROJECT_DIR / "camera2_pose.npz"
+
+TRACKING_1 = CAM1_FOLDER / "camera1_marker11_tracking.csv"
+TRACKING_2 = CAM2_FOLDER / "camera2_marker11_tracking.csv"
+
+OUTPUT_DIR = PROJECT_DIR / "bollard_3d_reconstruction"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# 2. SYNCHRONISATION SETTINGS
+# ============================================================
+
+# Camera 2 corrected time = Camera 2 time + offset.
+
+CAMERA2_OFFSET = -0.890
+
+# Maximum permitted difference between corrected timestamps.
+
+MAX_TIME_DIFFERENCE_S = 0.015
+
+
+# ============================================================
+# 3. LOAD CAMERA CALIBRATION
+# ============================================================
+
+def load_calibration(path):
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Calibration file not found: {path}"
+        )
+
+    data = np.load(path)
+
+    K = data["K"].astype(float)
+    distortion = data["distortion"].astype(float)
+
+    print(f"\nLoaded calibration: {path.name}")
+
+    return K, distortion
+
+
+# ============================================================
+# 4. LOAD CAMERA POSES
+# ============================================================
+
+def load_pose(path):
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Camera pose file not found: {path}"
+        )
+
+    data = np.load(path)
+
+    R = data["R"].astype(float)
+    t = data["t"].astype(float).reshape(3, 1)
+
+    print(f"\nLoaded camera pose: {path.name}")
+
+    return R, t
+
+
+# ============================================================
+# 5. LOAD TRACKING DATA
+# ============================================================
+
+def load_tracking(csv_path):
+
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Tracking file not found: {csv_path}"
+        )
+
+    df = pd.read_csv(csv_path)
+
+    # Required columns.
+    # The tracking CSV contains time, x and y.
+    # It does not contain a frame column.
+
+    required_columns = {"time", "x", "y"}
+
+    missing = required_columns - set(df.columns)
+
+    if missing:
+        raise ValueError(
+            f"{csv_path.name} is missing columns: {missing}"
+        )
+
+    # Keep only the columns needed for reconstruction.
+
+    df = df[["time", "x", "y"]].copy()
+
+    # Remove frames where the marker was not detected.
+
+    df = df.dropna(
+        subset=["time", "x", "y"]
+    )
+
+    # Ensure values are numeric.
+
+    df["time"] = pd.to_numeric(
+        df["time"],
+        errors="coerce"
+    )
+
+    df["x"] = pd.to_numeric(
+        df["x"],
+        errors="coerce"
+    )
+
+    df["y"] = pd.to_numeric(
+        df["y"],
+        errors="coerce"
+    )
+
+    df = df.dropna(
+        subset=["time", "x", "y"]
+    )
+
+    # Sort chronologically.
+
+    df = df.sort_values(
+        "time"
+    ).reset_index(drop=True)
+
+    print(f"\nLoaded tracking file: {csv_path.name}")
+    print(f"Valid detections: {len(df)}")
+
+    print(
+        f"Time range: {df['time'].min():.3f} "
+        f"to {df['time'].max():.3f} seconds"
+    )
+
+    return df
+
+
+# ============================================================
+# 6. MATCH CAMERA OBSERVATIONS IN TIME
+# ============================================================
+
+def match_timestamps(cam1_df, cam2_df, offset):
+
+    """
+    Match Camera 1 observations with the nearest Camera 2
+    observations after applying the synchronisation offset.
+
+    Each observation can only be used once.
+    """
+
+    t1 = cam1_df["time"].to_numpy()
+
+    t2 = (
+        cam2_df["time"].to_numpy()
+        + offset
+    )
+
+    candidates = []
+
+    for i, time1 in enumerate(t1):
+
+        j = int(
+            np.argmin(np.abs(t2 - time1))
+        )
+
+        difference = abs(t2[j] - time1)
+
+        if difference <= MAX_TIME_DIFFERENCE_S:
+
+            candidates.append(
+                (difference, i, j)
+            )
+
+    # Prioritise the closest timestamp matches.
+
+    candidates.sort(
+        key=lambda item: item[0]
+    )
+
+    used1 = set()
+    used2 = set()
+
+    matches = []
+
+    for difference, i, j in candidates:
+
+        if i in used1 or j in used2:
+            continue
+
+        used1.add(i)
+        used2.add(j)
+
+        matches.append(
+            (i, j, difference)
+        )
+
+    # Sort matches chronologically.
+
+    matches.sort(
+        key=lambda item: t1[item[0]]
+    )
+
+    return matches
+
+
+# ============================================================
+# 7. TRIANGULATE MATCHED OBSERVATIONS
+# ============================================================
+
+def triangulate(
+    matches,
+    cam1_df,
+    cam2_df,
+    K1,
+    D1,
+    K2,
+    D2,
+    R1,
+    t1,
+    R2,
+    t2
+):
+
+    # Projection matrices.
+    # Camera poses transform world coordinates into
+    # camera coordinates.
+
+    P1 = K1 @ np.hstack((R1, t1))
+    P2 = K2 @ np.hstack((R2, t2))
+
+    points1 = np.array([
+        [
+            cam1_df.iloc[i]["x"],
+            cam1_df.iloc[i]["y"]
+        ]
+        for i, j, dt in matches
+    ], dtype=np.float32).reshape(-1, 1, 2)
+
+    points2 = np.array([
+        [
+            cam2_df.iloc[j]["x"],
+            cam2_df.iloc[j]["y"]
+        ]
+        for i, j, dt in matches
+    ], dtype=np.float32).reshape(-1, 1, 2)
+
+    # Undistort pixel coordinates.
+    # P=K retains pixel-coordinate units.
+
+    undistorted1 = cv2.undistortPoints(
+        points1,
+        K1,
+        D1,
+        P=K1
+    ).reshape(-1, 2).T
+
+    undistorted2 = cv2.undistortPoints(
+        points2,
+        K2,
+        D2,
+        P=K2
+    ).reshape(-1, 2).T
+
+    # Reconstruct homogeneous 3D coordinates.
+
+    points4d = cv2.triangulatePoints(
+        P1,
+        P2,
+        undistorted1,
+        undistorted2
+    )
+
+    # Convert to ordinary XYZ coordinates.
+
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore"
+    ):
+
+        points3d = (
+            points4d[:3, :]
+            / points4d[3, :]
+        ).T
+
+    return points3d
+
+
+# ============================================================
+# 8. CHECK CAMERA VISIBILITY
+# ============================================================
+
+def check_camera_visibility(points3d, R1, t1, R2, t2):
+
+    camera1_coordinates = (
+        R1 @ points3d.T + t1
+    )
+
+    camera2_coordinates = (
+        R2 @ points3d.T + t2
+    )
+
+    in_front = (
+        (camera1_coordinates[2, :] > 0)
+        &
+        (camera2_coordinates[2, :] > 0)
+    )
+
+    return in_front
+
+
+# ============================================================
+# 9. MAIN RECONSTRUCTION
+# ============================================================
+
+def main():
+
+    print("\n==========================================")
+    print("BOLLARD 3D RECONSTRUCTION")
+    print("==========================================")
+
+    # --------------------------------------------------------
+    # Load calibrations
+    # --------------------------------------------------------
+
+    K1, D1 = load_calibration(CAM1_CALIBRATION)
+    K2, D2 = load_calibration(CAM2_CALIBRATION)
+
+    # --------------------------------------------------------
+    # Load camera poses
+    # --------------------------------------------------------
+
+    R1, t1 = load_pose(POSE_1)
+    R2, t2 = load_pose(POSE_2)
+
+    # --------------------------------------------------------
+    # Load tracking data
+    # --------------------------------------------------------
+
+    data1 = load_tracking(TRACKING_1)
+    data2 = load_tracking(TRACKING_2)
+
+    # --------------------------------------------------------
+    # Match observations
+    # --------------------------------------------------------
+
+    print("\nApplying synchronisation correction:")
+    print("Camera 2 offset:", CAMERA2_OFFSET, "seconds")
+
+    matches = match_timestamps(
+        data1,
+        data2,
+        CAMERA2_OFFSET
+    )
+
+    print("\nMatched observations:", len(matches))
+
+    if len(matches) == 0:
+
+        raise ValueError(
+            "No matching observations found. "
+            "Check synchronisation and timestamps."
+        )
+
+    # --------------------------------------------------------
+    # Triangulate
+    # --------------------------------------------------------
+
+    points3d = triangulate(
+        matches,
+        data1,
+        data2,
+        K1,
+        D1,
+        K2,
+        D2,
+        R1,
+        t1,
+        R2,
+        t2
+    )
+
+    # --------------------------------------------------------
+    # Calculate reconstructed timestamps
+    # --------------------------------------------------------
+
+    camera1_times = np.array([
+        data1.iloc[i]["time"]
+        for i, j, dt in matches
+    ])
+
+    camera2_times = np.array([
+        data2.iloc[j]["time"]
+        for i, j, dt in matches
+    ])
+
+    corrected_camera2_times = (
+        camera2_times + CAMERA2_OFFSET
+    )
+
+    times = (
+        camera1_times + corrected_camera2_times
+    ) / 2
+
+    # --------------------------------------------------------
+    # Check visibility and numerical validity
+    # --------------------------------------------------------
+
+    finite_points = np.all(
+        np.isfinite(points3d),
+        axis=1
+    )
+
+    in_front = np.zeros(
+        len(points3d),
+        dtype=bool
+    )
+
+    if np.any(finite_points):
+
+        in_front[finite_points] = check_camera_visibility(
+            points3d[finite_points],
+            R1,
+            t1,
+            R2,
+            t2
+        )
+
+    # --------------------------------------------------------
+    # Assemble output
+    # --------------------------------------------------------
+
+    result = pd.DataFrame({
+
+        "time_s": times,
+
+        # Store timestamps rather than frame numbers.
+        # The original tracking CSV has no frame column.
+
+        "camera1_time_s": camera1_times,
+
+        "camera2_time_s": camera2_times,
+
+        "camera2_corrected_time_s": corrected_camera2_times,
+
+        "time_difference_s": [
+            dt for i, j, dt in matches
+        ],
+
+        "X_m": points3d[:, 0],
+
+        "Y_m": points3d[:, 1],
+
+        "Z_m": points3d[:, 2],
+
+        "finite_coordinates": finite_points,
+
+        "in_front_of_both_cameras": in_front
+
+    })
+
+    # --------------------------------------------------------
+    # Save trajectory CSV
+    # --------------------------------------------------------
+
+    csv_path = (
+        OUTPUT_DIR / "bollard_3d_trajectory.csv"
+    )
+
+    result.to_csv(
+        csv_path,
+        index=False
+    )
+
+    # ========================================================
+    # 10. PLOT 3D TRAJECTORY
+    # ========================================================
+
+    fig = plt.figure(
+        figsize=(11, 8)
+    )
+
+    ax = fig.add_subplot(
+        111,
+        projection="3d"
+    )
+
+    valid = (
+        result["finite_coordinates"].to_numpy()
+        &
+        result["in_front_of_both_cameras"].to_numpy()
+    )
+
+    invalid = ~valid
+
+    if np.any(valid):
+
+        ax.plot(
+            result.loc[valid, "X_m"],
+            result.loc[valid, "Y_m"],
+            result.loc[valid, "Z_m"],
+            linewidth=0.8,
+            label="In front of both cameras"
+        )
+
+    if np.any(invalid):
+
+        ax.scatter(
+            result.loc[invalid, "X_m"],
+            result.loc[invalid, "Y_m"],
+            result.loc[invalid, "Z_m"],
+            marker="x",
+            label="Invalid or behind a camera"
+        )
+
+    ax.set_xlabel("X (m)")
+    ax.set_ylabel("Y (m)")
+    ax.set_zlabel("Z (m)")
+
+    ax.set_title(
+        "Reconstructed 3D Transmitter Bollard Trajectory"
+    )
+
+    ax.legend()
+
+    plt.tight_layout()
+
+    plot_path = (
+        OUTPUT_DIR / "bollard_3d_trajectory.png"
+    )
+
+    plt.savefig(
+        plot_path,
+        dpi=200,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+    # ========================================================
+    # 11. POSITION AGAINST TIME
+    # ========================================================
+
+    fig, axes = plt.subplots(
+        3, 1,
+        figsize=(12, 9),
+        sharex=True
+    )
+
+    axes[0].plot(
+        times,
+        points3d[:, 0]
+    )
+
+    axes[0].set_ylabel("X (m)")
+
+    axes[1].plot(
+        times,
+        points3d[:, 1]
+    )
+
+    axes[1].set_ylabel("Y (m)")
+
+    axes[2].plot(
+        times,
+        points3d[:, 2]
+    )
+
+    axes[2].set_ylabel("Z (m)")
+    axes[2].set_xlabel("Time (s)")
+
+    fig.suptitle(
+        "Transmitter Bollard Position Against Time"
+    )
+
+    plt.tight_layout()
+
+    position_plot_path = (
+        OUTPUT_DIR / "bollard_position_vs_time.png"
+    )
+
+    plt.savefig(
+        position_plot_path,
+        dpi=200,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+    # ========================================================
+    # 12. SUMMARY
+    # ========================================================
+
+    valid_count = int(finite_points.sum())
+    visible_count = int(valid.sum())
+
+    median_difference = np.median(
+        result["time_difference_s"]
+    )
+
+    print("\n==========================================")
+    print("3D RECONSTRUCTION COMPLETE")
+    print("==========================================")
+
+    print(
+        "\nNumber of matched observations:",
+        len(result)
+    )
+
+    print(
+        "Finite reconstructed coordinates:",
+        valid_count
+    )
+
+    print(
+        "In front of both cameras:",
+        visible_count
+    )
+
+    print(
+        "Median timestamp difference:",
+        f"{median_difference:.5f} s"
+    )
+
+    print("\nCoordinate ranges:")
+
+    for axis in ["X_m", "Y_m", "Z_m"]:
+
+        values = result[axis].to_numpy()
+
+        values = values[np.isfinite(values)]
+
+        if len(values) > 0:
+
+            print(
+                axis,
+                f"{values.min():.3f}",
+                "to",
+                f"{values.max():.3f}",
+                "m"
+            )
+
+        else:
+
+            print(axis, "No valid values")
+
+    # --------------------------------------------------------
+    # Save summary text file
+    # --------------------------------------------------------
+
+    summary_path = (
+        OUTPUT_DIR / "reconstruction_summary.txt"
+    )
+
+    with open(
+        summary_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        file.write("BOLLARD 3D RECONSTRUCTION SUMMARY\n")
+        file.write("==================================\n\n")
+
+        file.write(
+            f"Camera 2 synchronisation offset: "
+            f"{CAMERA2_OFFSET:.3f} s\n"
+        )
+
+        file.write(
+            f"Maximum timestamp difference: "
+            f"{MAX_TIME_DIFFERENCE_S:.3f} s\n\n"
+        )
+
+        file.write(
+            f"Matched observations: {len(result)}\n"
+        )
+
+        file.write(
+            f"Finite reconstructed coordinates: "
+            f"{valid_count}\n"
+        )
+
+        file.write(
+            f"In front of both cameras: "
+            f"{visible_count}\n"
+        )
+
+        file.write(
+            f"Median timestamp difference: "
+            f"{median_difference:.5f} s\n\n"
+        )
+
+        file.write("Coordinate ranges:\n")
+
+        for axis in ["X_m", "Y_m", "Z_m"]:
+
+            values = result[axis].to_numpy()
+
+            values = values[np.isfinite(values)]
+
+            if len(values) > 0:
+
+                file.write(
+                    f"{axis}: {values.min():.3f} "
+                    f"to {values.max():.3f} m\n"
+                )
+
+            else:
+
+                file.write(
+                    f"{axis}: No valid values\n"
+                )
+
+    # --------------------------------------------------------
+    # Print saved files
+    # --------------------------------------------------------
+
+    print("\nSaved files:")
+
+    print(csv_path)
+    print(plot_path)
+    print(position_plot_path)
+    print(summary_path)
+
+    print("\n==========================================")
+
+
+# ============================================================
+# 13. RUN
+# ============================================================
+
+if __name__ == "__main__":
+
+    main()
