@@ -1,18 +1,36 @@
-
 # -*- coding: utf-8 -*-
 """
-02_camera_pose.py
+02_experimental_environment.py
 
-Estimate the position and orientation of two cameras using known ArUco
-marker positions in the experimental room.
+ENVIRONMENT / CAMERA-POSE SCRIPT
 
-Uses:
-- Measured marker CENTRE coordinates
-- Measured camera positions
-- Existing intrinsic calibration files
-- RANSAC to reject incorrectly matched marker corners
+Purpose:
+    1. Estimate camera position and orientation from room references.
+    2. Use known ArUco marker corners to obtain an initial pose.
+    3. Detect black-outlined corners of known coloured cuboids.
+    4. Add matched cuboid corners to the ArUco correspondences and
+       refine the camera pose using the combined geometric data.
+    5. Save camera-pose, detection and diagnostic outputs.
 
-Room dimensions: 3.34 x 3.63 x 2.52 metres
+IMPORTANT:
+    No camera position is entered or assumed. Camera position and
+    orientation are calculated from the reference objects.
+
+    Intrinsic calibration is performed separately by
+    01_camera_intrinsic_calibration.py.
+
+    ArUco markers provide the initial pose used to identify which
+    detected cuboid image corners correspond to the known 3D cuboid
+    corners. The combined ArUco + cuboid correspondences are then
+    passed through robust pose estimation and refinement.
+
+    Cuboid corners must be clearly visible. Black outlines on the
+    coloured faces/edges help the image-corner detector. The boxes
+    must have measured room coordinates, dimensions and orientation.
+
+Units:
+    All physical distances are in metres.
+    All box Euler angles are in degrees.
 """
 
 import cv2
@@ -20,856 +38,1477 @@ import numpy as np
 from pathlib import Path
 
 
-# ============================================================
-# 1. SETTINGS
-# ============================================================
+# ####################################################################
+# ####################################################################
+# SECTION 1: USER CONFIGURATION
+# CHANGE EXPERIMENTAL PARAMETERS HERE
+# ####################################################################
+# ####################################################################
+
+# ------------------------------------------------------------
+# A. GENERAL FILE SETTINGS
+# ------------------------------------------------------------
 
 BASE_FOLDER = Path(__file__).resolve().parent
 
+# Save diagnostic images with detected ArUco corners and axes.
+SAVE_DIAGNOSTIC_IMAGES = True
+
+
+# ------------------------------------------------------------
+# B. ROOM SETTINGS
+# ------------------------------------------------------------
+
+# Room dimensions in X, Y, Z (metres).
 ROOM_DIMENSIONS = np.array([3.34, 3.63, 2.52], dtype=float)
 
-MARKER_SIZE = 0.10  # 10 cm, in metres
 
+# ------------------------------------------------------------
+# C. CAMERA SETTINGS
+# ------------------------------------------------------------
+
+# For each camera, provide only the intrinsic calibration file,
+# reference photograph and output pose filename.
+# Camera position and orientation are NOT inputs.
 CAMERAS = {
-
     "Camera 1": {
-        "calibration": BASE_FOLDER / "camera1_intrinsic_calibration.npz",
-        "image": BASE_FOLDER / "camera1-marker-reference-photo.jpg",
-        "output": BASE_FOLDER / "camera1_pose.npz",
-        "known_position": np.array([2.44, 0.60, 0.72], dtype=float),
+        "calibration_file": BASE_FOLDER / "camera1_intrinsic_calibration.npz",
+        "reference_image": BASE_FOLDER / "camera1-marker-reference-photo.jpg",
+        "pose_file": BASE_FOLDER / "camera1_pose.npz",
     },
 
     "Camera 2": {
-        "calibration": BASE_FOLDER / "camera2_intrinsic_calibration.npz",
-        "image": BASE_FOLDER / "camera2-marker-reference-photo.jpeg",
-        "output": BASE_FOLDER / "camera2_pose.npz",
-        "known_position": np.array([1.12, 0.60, 0.72], dtype=float),
+        "calibration_file": BASE_FOLDER / "camera2_intrinsic_calibration.npz",
+        "reference_image": BASE_FOLDER / "camera2-marker-reference-photo.jpeg",
+        "pose_file": BASE_FOLDER / "camera2_pose.npz",
     },
 }
 
 
-# ============================================================
-# 2. ARUCO DICTIONARY AND DETECTOR
-# ============================================================
+# ------------------------------------------------------------
+# D. ARUCO SETTINGS
+# ------------------------------------------------------------
 
-ARUCO_DICTIONARY = cv2.aruco.getPredefinedDictionary(
-    cv2.aruco.DICT_4X4_50
-)
+USE_ARUCO = True
 
-DETECTOR_PARAMETERS = cv2.aruco.DetectorParameters()
+# Available examples include:
+# "DICT_4X4_50", "DICT_4X4_100", "DICT_5X5_50", "DICT_6X6_250".
+ARUCO_DICTIONARY_NAME = "DICT_4X4_50"
 
-DETECTOR = cv2.aruco.ArucoDetector(
-    ARUCO_DICTIONARY,
-    DETECTOR_PARAMETERS
-)
+# Physical side length of the ArUco markers (metres).
+MARKER_SIZE = 0.10
 
+# RANSAC settings for camera pose estimation.
+RANSAC_ITERATIONS = 300
+RANSAC_REPROJECTION_ERROR = 5.0       # pixels
+RANSAC_CONFIDENCE = 0.99
 
-# ============================================================
-# 3. MEASURED MARKER CENTRE COORDINATES
-# ============================================================
+# Minimum number of reliable image corners and known markers.
+MIN_RANSAC_INLIER_CORNERS = 6
+MIN_RANSAC_INLIER_MARKERS = 2
 
-# Coordinates represent the CENTRE of each physical marker.
-
-MARKER_CENTRES = {
-
-    0: np.array([2.00, 3.62, 2.00], dtype=float),
-
-    1: np.array([0.00, 2.62, 1.60], dtype=float),
-
-    2: np.array([0.00, 2.62, 1.00], dtype=float),
-
-    6: np.array([3.34, 2.62, 1.00], dtype=float),
-
-    10: np.array([2.00, 3.62, 1.00], dtype=float),
-
-}
-
-
-# ============================================================
-# 4. MARKER PLANES AND CORNER ORIENTATIONS
-# ============================================================
-
-# YZ = marker lies parallel to the YZ plane (constant X).
-# XZ = marker lies parallel to the XZ plane (constant Y).
-
-MARKER_PLANES = {
-
-    0: "XZ",
-    1: "YZ",
-    2: "YZ",
-    6: "YZ",
-    10: "XZ",
-
-}
-
-
-# All markers have their printed TOP pointing towards +Z.
-# Therefore, no rotational corner shift is required.
-
-# MARKER_CORNER_SHIFT:
-# 0 = no rotation
-# 1 = rotate correspondence by one corner
-# 2 = rotate correspondence by two corners
-# 3 = rotate correspondence by three corners
-
-MARKER_CORNER_SHIFT = {
-
-    0: 0,
-    1: 0,
-    2: 0,
-    6: 0,
-    10: 0,
-
-}
-
-
-# MARKER_CORNER_DIRECTION:
+# Each marker entry contains:
+# centre: measured physical CENTRE [X, Y, Z] in metres.
+# plane: "YZ" or "XZ".
+# direction: +1 or -1, according to the printed horizontal direction.
+# corner_shift: 0, 1, 2 or 3 to rotate the corner correspondence.
 #
-# +1 = printed right points towards increasing room coordinate.
-# -1 = printed right points towards decreasing room coordinate.
-#
-# These values are based on the physical directions you confirmed.
+# Remove a marker entry if it is not being used.
+# Add a marker by adding another entry with its measured settings.
 
-MARKER_CORNER_DIRECTION = {
+MARKERS = {
+    0: {
+        "centre": np.array([2.00, 3.62, 2.00], dtype=float),
+        "plane": "XZ",
+        "direction": -1,
+        "corner_shift": 0,
+    },
 
-    0: -1,    # Printed right points towards decreasing X
-    1: -1,    # Printed right points towards decreasing Y
-    2: -1,    # Printed right points towards decreasing Y
-    6:  1,    # Printed right points towards increasing Y
-    10: -1,   # Printed right points towards decreasing X
+    1: {
+        "centre": np.array([0.00, 2.62, 1.60], dtype=float),
+        "plane": "YZ",
+        "direction": -1,
+        "corner_shift": 0,
+    },
 
+    2: {
+        "centre": np.array([0.00, 2.62, 1.00], dtype=float),
+        "plane": "YZ",
+        "direction": -1,
+        "corner_shift": 0,
+    },
+
+    6: {
+        "centre": np.array([3.34, 2.62, 1.00], dtype=float),
+        "plane": "YZ",
+        "direction": 1,
+        "corner_shift": 0,
+    },
+
+    10: {
+        "centre": np.array([2.00, 3.62, 1.00], dtype=float),
+        "plane": "XZ",
+        "direction": -1,
+        "corner_shift": 0,
+    },
 }
 
 
+# ------------------------------------------------------------
+# E. COLOURED REFERENCE BOX SETTINGS
+# ------------------------------------------------------------
+
+USE_COLOURED_BOXES = True
+
+# Add one entry for each fixed box.
+#
+# centre: measured physical centre [X, Y, Z] in metres.
+# dimensions: physical width (X), depth (Y), height (Z), in metres.
+# orientation: Euler angles [rotation about X, Y, Z], in degrees.
+# colour: one of the keys in COLOUR_RANGES below.
+# Physical preparation: outline the visible cuboid edges/corners in black
+# marker, keeping the lines thin, continuous and high-contrast.
+#
+# IMPORTANT:
+# The example dictionary is deliberately empty because your actual
+# box measurements have not yet been supplied.
+#
+# Example structure:
+#
+# "Box 1": {
+#     "colour": "orange",
+#     "centre": np.array([1.50, 2.00, 1.00], dtype=float),
+#     "dimensions": np.array([0.20, 0.10, 0.15], dtype=float),
+#     "orientation": np.array([0.0, 0.0, 0.0], dtype=float),
+# },
+
+BOXES = {
+    # Add measured boxes here.
+}
+
+
+# ------------------------------------------------------------
+# F. COLOUR DETECTION SETTINGS
+# ------------------------------------------------------------
+
+# HSV ranges use OpenCV's scale:
+# Hue:        0 to 179
+# Saturation: 0 to 255
+# Brightness: 0 to 255
+#
+# Red uses two hue ranges because red wraps around the HSV hue scale.
+
+COLOUR_RANGES = {
+    "red": [
+        ((0, 100, 60), (10, 255, 255)),
+        ((170, 100, 60), (179, 255, 255)),
+    ],
+
+    "orange": [
+        ((5, 100, 60), (25, 255, 255)),
+    ],
+
+    "green": [
+        ((35, 70, 50), (90, 255, 255)),
+    ],
+
+    "blue": [
+        ((90, 70, 50), (135, 255, 255)),
+    ],
+
+    "yellow": [
+        ((20, 80, 70), (38, 255, 255)),
+    ],
+}
+
+# Ignore colour regions smaller than this many pixels.
+MINIMUM_BOX_CONTOUR_AREA = 500
+
+# Cuboid corner detection/refinement settings.
+# Black marker outlines should be clearly visible against the box colour.
+BOX_CORNER_ROI_PADDING = 18          # pixels around detected colour region
+BOX_CORNER_MAX_FEATURES = 120
+BOX_CORNER_QUALITY_LEVEL = 0.01
+BOX_CORNER_MIN_DISTANCE = 5           # pixels between detected features
+BOX_CORNER_SEARCH_RADIUS = 40         # max projected-to-detected corner gap
+BOX_CORNER_EDGE_LOW_THRESHOLD = 35
+BOX_CORNER_EDGE_HIGH_THRESHOLD = 110
+MIN_BOX_CORNERS_FOR_REFINEMENT = 1
+
+# Maximum distance (pixels) between the projected known box centre
+# and a detected colour-region centre when matching boxes of the
+# same colour. Increase if perspective/occlusion shifts the visible
+# colour-region centre substantially.
+MAX_BOX_MATCH_DISTANCE_PIXELS = 300
+
+# Morphological cleanup kernel size. Must be an odd integer.
+COLOUR_MASK_KERNEL_SIZE = 5
+
+# Draw the expected projected 3D box outline on the reference image.
+DRAW_PROJECTED_BOX_GEOMETRY = True
+
+
+# ------------------------------------------------------------
+# G. QUALITY / WARNING THRESHOLDS
+# ------------------------------------------------------------
+
+# Camera-pose reprojection RMS thresholds (pixels).
+POSE_RMS_NOTE_THRESHOLD = 2.0
+POSE_RMS_WARNING_THRESHOLD = 5.0
+
+# Length of the camera coordinate axes drawn on diagnostic images (m).
+CAMERA_AXIS_LENGTH = 0.25
+
+
+# ####################################################################
+# END OF USER CONFIGURATION
+# DO NOT NORMALLY CHANGE CODE BELOW THIS LINE
+# ####################################################################
+
+
 # ============================================================
-# 5. BUILD THE FOUR WORLD-COORDINATE MARKER CORNERS
+# SECTION 2: INITIALISATION AND CONFIGURATION CHECKS
 # ============================================================
 
-def get_world_corners(marker_id):
+def get_aruco_dictionary():
+    """Return the selected predefined OpenCV ArUco dictionary."""
 
-    centre = MARKER_CENTRES[marker_id]
+    if not hasattr(cv2.aruco, ARUCO_DICTIONARY_NAME):
+        raise ValueError(
+            f"Unknown ArUco dictionary: {ARUCO_DICTIONARY_NAME}"
+        )
 
-    x, y, z = centre
+    dictionary_id = getattr(cv2.aruco, ARUCO_DICTIONARY_NAME)
 
+    return cv2.aruco.getPredefinedDictionary(dictionary_id)
+
+
+def check_configuration():
+    """Check the user configuration before running the algorithms."""
+
+    print("\nEXPERIMENT CONFIGURATION")
+    print("-" * 65)
+    print("Room dimensions (m):", ROOM_DIMENSIONS)
+    print("ArUco enabled:", USE_ARUCO)
+    print("Coloured boxes enabled:", USE_COLOURED_BOXES)
+    print("Configured marker IDs:", list(MARKERS.keys()))
+    print("Configured boxes:", list(BOXES.keys()))
+
+    if np.any(ROOM_DIMENSIONS <= 0):
+        raise ValueError("Room dimensions must all be positive.")
+
+    if USE_ARUCO:
+        if MARKER_SIZE <= 0:
+            raise ValueError("MARKER_SIZE must be positive.")
+
+        if len(MARKERS) == 0:
+            raise ValueError(
+                "ArUco is enabled, but no markers are configured."
+            )
+
+        for marker_id, settings in MARKERS.items():
+            centre = np.asarray(settings["centre"], dtype=float)
+
+            if centre.shape != (3,):
+                raise ValueError(
+                    f"Marker {marker_id}: centre must contain X, Y, Z."
+                )
+
+            if settings["plane"] not in ("XZ", "YZ"):
+                raise ValueError(
+                    f"Marker {marker_id}: plane must be XZ or YZ."
+                )
+
+            if settings["direction"] not in (-1, 1):
+                raise ValueError(
+                    f"Marker {marker_id}: direction must be -1 or +1."
+                )
+
+            if settings["corner_shift"] not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"Marker {marker_id}: corner_shift must be 0-3."
+                )
+
+            if np.any(centre < 0) or np.any(centre > ROOM_DIMENSIONS):
+                raise ValueError(
+                    f"Marker {marker_id} centre lies outside the room."
+                )
+
+    if USE_COLOURED_BOXES:
+        for box_name, settings in BOXES.items():
+            if settings["colour"].lower() not in COLOUR_RANGES:
+                raise ValueError(
+                    f"{box_name}: colour '{settings['colour']}' "
+                    "has no HSV range in COLOUR_RANGES."
+                )
+
+            dimensions = np.asarray(settings["dimensions"], dtype=float)
+            centre = np.asarray(settings["centre"], dtype=float)
+            orientation = np.asarray(settings["orientation"], dtype=float)
+
+            if dimensions.shape != (3,) or np.any(dimensions <= 0):
+                raise ValueError(
+                    f"{box_name}: dimensions must be positive "
+                    "[width, depth, height]."
+                )
+
+            if centre.shape != (3,):
+                raise ValueError(
+                    f"{box_name}: centre must contain X, Y, Z."
+                )
+
+            if orientation.shape != (3,):
+                raise ValueError(
+                    f"{box_name}: orientation must contain X, Y, Z angles."
+                )
+
+            if np.any(centre < 0) or np.any(centre > ROOM_DIMENSIONS):
+                raise ValueError(
+                    f"{box_name} centre lies outside the room dimensions."
+                )
+
+    if COLOUR_MASK_KERNEL_SIZE < 1 or COLOUR_MASK_KERNEL_SIZE % 2 == 0:
+        raise ValueError("COLOUR_MASK_KERNEL_SIZE must be a positive odd number.")
+
+
+# ============================================================
+# SECTION 3: LOAD INTRINSIC CAMERA CALIBRATION
+# ============================================================
+
+def load_intrinsic_calibration(camera_name, settings):
+    """Load the intrinsic calibration produced by the separate script."""
+
+    calibration_file = Path(settings["calibration_file"])
+    if not calibration_file.exists():
+        raise FileNotFoundError(
+            f"{camera_name}: intrinsic calibration file not found:\n"
+            f"{calibration_file}\n"
+            "Run 01_camera_intrinsic_calibration.py first."
+        )
+
+    print(f"\n{camera_name}: loading intrinsic calibration:", calibration_file)
+    with np.load(calibration_file) as data:
+        return {
+            "K": data["K"],
+            "distortion": data["distortion"],
+            "image_width": int(data["image_width"]),
+            "image_height": int(data["image_height"]),
+        }
+
+
+# ============================================================
+# SECTION 4: ARUCO WORLD GEOMETRY AND CAMERA POSE
+# ============================================================
+
+def get_marker_world_corners(marker_id):
+    """Build the four physical room-coordinate corners of a marker."""
+
+    settings = MARKERS[marker_id]
+    x, y, z = np.asarray(settings["centre"], dtype=float)
     half = MARKER_SIZE / 2.0
 
-    plane = MARKER_PLANES[marker_id]
-
-    if plane == "YZ":
-
-        # Default horizontal direction is increasing Y.
-
+    if settings["plane"] == "YZ":
         corners = np.array([
-
-            [x, y - half, z + half],  # Top-left
-
-            [x, y + half, z + half],  # Top-right
-
-            [x, y + half, z - half],  # Bottom-right
-
-            [x, y - half, z - half],  # Bottom-left
-
+            [x, y - half, z + half],
+            [x, y + half, z + half],
+            [x, y + half, z - half],
+            [x, y - half, z - half],
         ], dtype=np.float32)
 
-    elif plane == "XZ":
-
-        # Default horizontal direction is increasing X.
-
+    elif settings["plane"] == "XZ":
         corners = np.array([
-
-            [x - half, y, z + half],  # Top-left
-
-            [x + half, y, z + half],  # Top-right
-
-            [x + half, y, z - half],  # Bottom-right
-
-            [x - half, y, z - half],  # Bottom-left
-
+            [x - half, y, z + half],
+            [x + half, y, z + half],
+            [x + half, y, z - half],
+            [x - half, y, z - half],
         ], dtype=np.float32)
 
     else:
-
         raise ValueError(
-            f"Unknown plane for marker {marker_id}"
+            f"Unknown plane for marker {marker_id}."
         )
 
-    # Reverse horizontal direction when required.
-    # This swaps left and right while keeping top and bottom.
-
-    if MARKER_CORNER_DIRECTION[marker_id] == -1:
-
+    if settings["direction"] == -1:
         corners = corners[[1, 0, 3, 2]]
 
-    return corners
-
-
-# ============================================================
-# 6. MATCH WORLD CORNERS TO OPENCV CORNER ORDER
-# ============================================================
-
-def reorder_world_corners(marker_id):
-
-    """
-    Reorder physical world corners to match the corner order
-    returned by OpenCV's ArUco detector.
-
-    First applies the horizontal direction setting.
-    Then applies the rotational corner shift.
-    """
-
-    corners = get_world_corners(marker_id)
-
-    shift = MARKER_CORNER_SHIFT[marker_id]
-
-    corners = np.roll(
+    return np.roll(
         corners,
-        shift=shift,
+        shift=settings["corner_shift"],
         axis=0
     )
 
-    return corners
 
-
-# ============================================================
-# 7. CHECK THE COORDINATE CONFIGURATION
-# ============================================================
-
-def check_configuration():
-
-    print("\nROOM AND COORDINATE SETTINGS")
-
-    print("-" * 45)
-
-    print(f"Room dimensions: {ROOM_DIMENSIONS} m")
-
-    print(f"Marker size: {MARKER_SIZE:.3f} m")
-
-    if set(MARKER_CENTRES) != set(MARKER_PLANES):
-
-        raise ValueError(
-            "Every marker must have a defined physical plane."
-        )
-
-    if set(MARKER_CENTRES) != set(MARKER_CORNER_SHIFT):
-
-        raise ValueError(
-            "Every marker must have a corner shift setting."
-        )
-
-    if set(MARKER_CENTRES) != set(MARKER_CORNER_DIRECTION):
-
-        raise ValueError(
-            "Every marker must have a corner direction setting."
-        )
-
-    # Check marker positions against room dimensions.
-
-    for marker_id, centre in MARKER_CENTRES.items():
-
-        if np.any(centre < 0) or np.any(centre > ROOM_DIMENSIONS):
-
-            raise ValueError(
-                f"Marker {marker_id} lies outside the room dimensions."
-            )
-
-    # Check camera positions against room dimensions.
-
-    for camera_name, settings in CAMERAS.items():
-
-        position = settings["known_position"]
-
-        if np.any(position < 0) or np.any(position > ROOM_DIMENSIONS):
-
-            raise ValueError(
-                f"{camera_name} lies outside the room dimensions."
-            )
-
-
-# ============================================================
-# 8. ESTIMATE ONE CAMERA'S POSE
-# ============================================================
-
-def estimate_camera_pose(camera_name, settings):
-
-    calibration_file = settings["calibration"]
-
-    image_file = settings["image"]
-
-    output_file = settings["output"]
-
-
-    # --------------------------------------------------------
-    # LOAD INTRINSIC CALIBRATION
-    # --------------------------------------------------------
-
-    if not calibration_file.exists():
-
-        raise FileNotFoundError(
-            f"Calibration file not found:\n{calibration_file}"
-        )
-
-    calibration = np.load(calibration_file)
+def estimate_camera_pose(camera_name, settings, calibration, image):
+    """Estimate one camera's position and orientation from ArUco markers."""
 
     K = calibration["K"]
-
     distortion = calibration["distortion"]
 
+    detector = cv2.aruco.ArucoDetector(
+        get_aruco_dictionary(),
+        cv2.aruco.DetectorParameters()
+    )
 
-    # --------------------------------------------------------
-    # LOAD REFERENCE IMAGE
-    # --------------------------------------------------------
+    detected_corners, detected_ids, rejected = detector.detectMarkers(image)
 
-    image = cv2.imread(str(image_file))
-
-    if image is None:
-
-        raise FileNotFoundError(
-            f"Could not load reference image:\n{image_file}"
-        )
-
-    image_height, image_width = image.shape[:2]
-
-    calibrated_width = int(calibration["image_width"])
-
-    calibrated_height = int(calibration["image_height"])
-
-    if (image_width, image_height) != (
-        calibrated_width, calibrated_height
-    ):
-
-        raise ValueError(
-            f"{camera_name}: image resolution does not match "
-            f"intrinsic calibration.\n"
-            f"Reference image: {image_width} x {image_height}\n"
-            f"Calibration: {calibrated_width} x {calibrated_height}"
-        )
-
-
-    # --------------------------------------------------------
-    # DETECT ARUCO MARKERS
-    # --------------------------------------------------------
-
-    corners, ids, rejected = DETECTOR.detectMarkers(image)
-
-    if ids is None:
-
+    if detected_ids is None:
         raise RuntimeError(
             f"{camera_name}: no ArUco markers detected."
         )
 
-
-    # --------------------------------------------------------
-    # DIAGNOSTIC: LABEL THE FOUR CORNERS OF EACH MARKER
-    # --------------------------------------------------------
-
-    corner_check_image = image.copy()
-
-    for marker_corners, marker_id_array in zip(corners, ids):
-
-        marker_id = int(marker_id_array[0])
-
-        points = marker_corners.reshape(4, 2).astype(int)
-
-        for corner_number, point in enumerate(points):
-
-            px, py = point
-
-            cv2.circle(
-                corner_check_image,
-                (px, py),
-                7,
-                (0, 0, 255),
-                -1
-            )
-
-            cv2.putText(
-                corner_check_image,
-                f"{marker_id}:{corner_number}",
-                (px + 8, py - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0, 0, 255),
-                2
-            )
-
-    corner_check_file = output_file.with_name(
-        output_file.stem + "_corner_indices.jpg"
-    )
-
-    cv2.imwrite(
-        str(corner_check_file),
-        corner_check_image
-    )
-
-    print("Corner diagnostic saved to:", corner_check_file)
-
-
-    detected_ids = ids.ravel().tolist()
+    detected_ids_list = detected_ids.ravel().tolist()
 
     print("\n" + "=" * 65)
-
-    print(camera_name)
-
+    print(camera_name, "ARUCO POSE ESTIMATION")
     print("=" * 65)
-
-    print("Detected marker IDs:", detected_ids)
-
-
-    # --------------------------------------------------------
-    # MATCH IMAGE POINTS TO WORLD POINTS
-    # --------------------------------------------------------
+    print("Detected marker IDs:", detected_ids_list)
 
     object_points = []
-
     image_points = []
-
     point_marker_ids = []
-
     used_markers = []
 
-    for marker_corners, marker_id_array in zip(corners, ids):
-
+    for marker_corners, marker_id_array in zip(
+        detected_corners, detected_ids
+    ):
         marker_id = int(marker_id_array[0])
 
-        if marker_id not in MARKER_CENTRES:
-
-            print(f"Ignoring unknown marker ID {marker_id}")
-
+        if marker_id not in MARKERS:
+            print(f"Ignoring unconfigured marker ID {marker_id}.")
             continue
 
-        # Four detected image corners.
-
-        points_2d = marker_corners.reshape(
-            4, 2
-        ).astype(np.float32)
-
-        # Four corresponding physical room corners.
-
-        points_3d = reorder_world_corners(marker_id)
+        points_2d = marker_corners.reshape(4, 2).astype(np.float32)
+        points_3d = get_marker_world_corners(marker_id)
 
         image_points.extend(points_2d)
-
         object_points.extend(points_3d)
-
         point_marker_ids.extend([marker_id] * 4)
-
         used_markers.append(marker_id)
 
-
-    object_points = np.asarray(
-        object_points,
-        dtype=np.float32
-    ).reshape(-1, 3)
-
-    image_points = np.asarray(
-        image_points,
-        dtype=np.float32
-    ).reshape(-1, 2)
-
-    point_marker_ids = np.asarray(
-        point_marker_ids,
-        dtype=int
-    )
-
-
-    print("Markers used:", used_markers)
-
-    print("Number of image corner points:", len(image_points))
-
-
     if len(used_markers) < 2:
-
         raise RuntimeError(
-            f"{camera_name}: at least two known markers "
+            f"{camera_name}: at least two configured markers "
             "must be detected."
         )
 
-
-    # --------------------------------------------------------
-    # INITIAL CAMERA POSE USING RANSAC
-    # --------------------------------------------------------
+    object_points = np.asarray(object_points, dtype=np.float32).reshape(-1, 3)
+    image_points = np.asarray(image_points, dtype=np.float32).reshape(-1, 2)
+    point_marker_ids = np.asarray(point_marker_ids, dtype=int)
 
     success, rvec, tvec, inliers = cv2.solvePnPRansac(
-
         object_points,
-
         image_points,
-
         K,
-
         distortion,
-
-        iterationsCount=300,
-
-        reprojectionError=5.0,
-
-        confidence=0.99,
-
+        iterationsCount=RANSAC_ITERATIONS,
+        reprojectionError=RANSAC_REPROJECTION_ERROR,
+        confidence=RANSAC_CONFIDENCE,
         flags=cv2.SOLVEPNP_ITERATIVE
-
     )
-
 
     if not success or inliers is None:
-
         raise RuntimeError(
-            f"{camera_name}: solvePnPRansac failed. "
-            "Check marker coordinates and physical corner ordering."
+            f"{camera_name}: solvePnPRansac failed. Check marker "
+            "coordinates and physical corner ordering."
         )
-
 
     inlier_indices = inliers.ravel()
+    inlier_marker_ids = np.unique(point_marker_ids[inlier_indices])
 
-    inlier_marker_ids = np.unique(
-        point_marker_ids[inlier_indices]
-    )
+    print("RANSAC inlier corners:",
+          len(inlier_indices), "/", len(image_points))
+    print("Markers represented by inliers:",
+          inlier_marker_ids.tolist())
 
-
-    print(
-        "RANSAC inlier corners:",
-        len(inlier_indices),
-        "/",
-        len(image_points)
-    )
-
-    print(
-        "Markers represented by inliers:",
-        inlier_marker_ids.tolist()
-    )
-
-
-    if len(inlier_indices) < 6 or len(inlier_marker_ids) < 2:
-
+    if (
+        len(inlier_indices) < MIN_RANSAC_INLIER_CORNERS
+        or len(inlier_marker_ids) < MIN_RANSAC_INLIER_MARKERS
+    ):
         raise RuntimeError(
-            f"{camera_name}: too few reliable inlier corners "
-            "from at least two markers. "
-            "The marker corner correspondences may be wrong."
+            f"{camera_name}: too few reliable RANSAC inliers."
         )
-
-
-    # --------------------------------------------------------
-    # REFINE CAMERA POSE USING RANSAC INLIERS
-    # --------------------------------------------------------
 
     inlier_object_points = object_points[inlier_indices]
-
     inlier_image_points = image_points[inlier_indices]
 
-
     if hasattr(cv2, "solvePnPRefineLM"):
-
         rvec, tvec = cv2.solvePnPRefineLM(
-
             inlier_object_points,
-
             inlier_image_points,
-
             K,
-
             distortion,
-
             rvec,
-
             tvec
-
         )
-
     else:
-
         success, rvec, tvec = cv2.solvePnP(
-
             inlier_object_points,
-
             inlier_image_points,
-
             K,
-
             distortion,
-
             rvec,
-
             tvec,
-
             useExtrinsicGuess=True,
-
             flags=cv2.SOLVEPNP_ITERATIVE
-
         )
-
         if not success:
-
-            raise RuntimeError(
-                f"{camera_name}: pose refinement failed."
-            )
-
-
-    # --------------------------------------------------------
-    # ROTATION MATRIX
-    # --------------------------------------------------------
+            raise RuntimeError(f"{camera_name}: pose refinement failed.")
 
     R, _ = cv2.Rodrigues(rvec)
-
-
-    # --------------------------------------------------------
-    # CAMERA POSITION IN ROOM COORDINATES
-    # --------------------------------------------------------
-
-    # Camera centre:
-    #
-    # C = -R^T t
-
     camera_position = -R.T @ tvec
 
+    projected_all, _ = cv2.projectPoints(
+        object_points, rvec, tvec, K, distortion
+    )
+    projected_all = projected_all.reshape(-1, 2)
+    all_errors = np.linalg.norm(image_points - projected_all, axis=1)
+    all_rms = np.sqrt(np.mean(all_errors ** 2))
 
-    # --------------------------------------------------------
-    # REPROJECTION ERROR
-    # --------------------------------------------------------
+    projected_inliers, _ = cv2.projectPoints(
+        inlier_object_points, rvec, tvec, K, distortion
+    )
+    projected_inliers = projected_inliers.reshape(-1, 2)
+    inlier_errors = np.linalg.norm(
+        inlier_image_points - projected_inliers, axis=1
+    )
+    inlier_rms = np.sqrt(np.mean(inlier_errors ** 2))
+
+    print("\nEstimated camera position (m):")
+    print(np.round(camera_position.ravel(), 4))
+    print("\nRMS error, all marker corners:",
+          f"{all_rms:.3f} pixels")
+    print("RMS error, RANSAC inliers:",
+          f"{inlier_rms:.3f} pixels")
+    print("\nRotation matrix R:\n", R)
+    print("\nTranslation vector t:\n", tvec.ravel())
+
+    return {
+        "R": R,
+        "rvec": rvec,
+        "t": tvec,
+        "camera_position": camera_position,
+        "reprojection_rms_all": all_rms,
+        "reprojection_rms_inliers": inlier_rms,
+        "marker_ids": np.array(used_markers),
+        "inlier_indices": inlier_indices,
+        "aruco_object_points": object_points,
+        "aruco_image_points": image_points,
+        "aruco_inlier_object_points": inlier_object_points,
+        "aruco_inlier_image_points": inlier_image_points,
+        "box_corner_matches": 0,
+        "box_corner_inliers": 0,
+    }
+
+
+def load_existing_pose(camera_name, pose_file):
+    """Load a previously saved pose when ArUco estimation is disabled."""
+
+    pose_file = Path(pose_file)
+
+    if not pose_file.exists():
+        raise FileNotFoundError(
+            f"{camera_name}: ArUco is disabled and no saved pose exists:\n"
+            f"{pose_file}"
+        )
+
+    with np.load(pose_file) as data:
+        return {
+            "R": data["R"],
+            "rvec": data["rvec"],
+            "t": data["t"],
+            "camera_position": data["camera_position"],
+            "reprojection_rms_all": data["reprojection_rms_all"],
+            "reprojection_rms_inliers": data["reprojection_rms_inliers"],
+            "marker_ids": data["marker_ids"],
+            "inlier_indices": data["inlier_indices"],
+            "aruco_object_points": data["aruco_object_points"] if "aruco_object_points" in data else np.empty((0, 3)),
+            "aruco_image_points": data["aruco_image_points"] if "aruco_image_points" in data else np.empty((0, 2)),
+            "aruco_inlier_object_points": data["aruco_inlier_object_points"] if "aruco_inlier_object_points" in data else np.empty((0, 3)),
+            "aruco_inlier_image_points": data["aruco_inlier_image_points"] if "aruco_inlier_image_points" in data else np.empty((0, 2)),
+            "box_corner_matches": int(data["box_corner_matches"]) if "box_corner_matches" in data else 0,
+            "box_corner_inliers": int(data["box_corner_inliers"]) if "box_corner_inliers" in data else 0,
+        }
+
+
+# ============================================================
+# SECTION 5: COLOURED BOX GEOMETRY AND DETECTION
+# ============================================================
+
+def rotation_matrix_from_euler(angles_degrees):
+    """
+    Convert box Euler angles [X, Y, Z] into a rotation matrix.
+
+    Rotation order: Rz @ Ry @ Rx.
+    """
+
+    ax, ay, az = np.radians(angles_degrees)
+
+    Rx = np.array([
+        [1, 0, 0],
+        [0, np.cos(ax), -np.sin(ax)],
+        [0, np.sin(ax), np.cos(ax)]
+    ], dtype=float)
+
+    Ry = np.array([
+        [np.cos(ay), 0, np.sin(ay)],
+        [0, 1, 0],
+        [-np.sin(ay), 0, np.cos(ay)]
+    ], dtype=float)
+
+    Rz = np.array([
+        [np.cos(az), -np.sin(az), 0],
+        [np.sin(az), np.cos(az), 0],
+        [0, 0, 1]
+    ], dtype=float)
+
+    return Rz @ Ry @ Rx
+
+
+def get_box_world_corners(box_settings):
+    """
+    Return the eight 3D corners of a box in room coordinates.
+
+    Dimensions are [width X, depth Y, height Z].
+    """
+
+    width, depth, height = np.asarray(
+        box_settings["dimensions"], dtype=float
+    )
+
+    local_corners = np.array([
+        [-width / 2, -depth / 2, -height / 2],
+        [ width / 2, -depth / 2, -height / 2],
+        [ width / 2,  depth / 2, -height / 2],
+        [-width / 2,  depth / 2, -height / 2],
+        [-width / 2, -depth / 2,  height / 2],
+        [ width / 2, -depth / 2,  height / 2],
+        [ width / 2,  depth / 2,  height / 2],
+        [-width / 2,  depth / 2,  height / 2],
+    ], dtype=float)
+
+    box_rotation = rotation_matrix_from_euler(
+        box_settings["orientation"]
+    )
+
+    centre = np.asarray(box_settings["centre"], dtype=float)
+
+    world_corners = (box_rotation @ local_corners.T).T + centre
+
+    return world_corners.astype(np.float32)
+
+
+def detect_colour_regions(image, colour_name):
+    """Detect all sufficiently large image regions matching one colour."""
+
+    colour_name = colour_name.lower()
+    if colour_name not in COLOUR_RANGES:
+        raise ValueError(f"No HSV settings for colour '{colour_name}'.")
+
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    combined_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+
+    for lower, upper in COLOUR_RANGES[colour_name]:
+        lower = np.array(lower, dtype=np.uint8)
+        upper = np.array(upper, dtype=np.uint8)
+        combined_mask = cv2.bitwise_or(
+            combined_mask, cv2.inRange(hsv, lower, upper)
+        )
+
+    kernel = np.ones(
+        (COLOUR_MASK_KERNEL_SIZE, COLOUR_MASK_KERNEL_SIZE), np.uint8
+    )
+    combined_mask = cv2.morphologyEx(
+        combined_mask, cv2.MORPH_OPEN, kernel
+    )
+    combined_mask = cv2.morphologyEx(
+        combined_mask, cv2.MORPH_CLOSE, kernel
+    )
+
+    contours, _ = cv2.findContours(
+        combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    results = []
+    for contour in contours:
+        area = float(cv2.contourArea(contour))
+        if area < MINIMUM_BOX_CONTOUR_AREA:
+            continue
+
+        x, y, width, height = cv2.boundingRect(contour)
+        moments = cv2.moments(contour)
+
+        if moments["m00"] != 0:
+            centre_px = np.array([
+                moments["m10"] / moments["m00"],
+                moments["m01"] / moments["m00"]
+            ], dtype=float)
+        else:
+            centre_px = np.array([
+                x + width / 2, y + height / 2
+            ], dtype=float)
+
+        results.append({
+            "bounding_box": (int(x), int(y), int(width), int(height)),
+            "centre_px": centre_px,
+            "area_px": area,
+            "contour": contour,
+        })
+
+    return results, combined_mask
+
+
+def detect_box_corner_candidates(image, bounding_box):
+    """Find image features near a coloured cuboid, especially black-line corners.
+
+    The colour-region bounding box limits the search. Shi-Tomasi features
+    are detected on a Canny edge map so intersections/endpoints of the
+    black marker outlines are favoured over smooth coloured regions.
+    """
+
+    x, y, width, height = bounding_box
+    image_height, image_width = image.shape[:2]
+    pad = BOX_CORNER_ROI_PADDING
+
+    x0 = max(0, x - pad)
+    y0 = max(0, y - pad)
+    x1 = min(image_width, x + width + pad)
+    y1 = min(image_height, y + height + pad)
+
+    roi = image[y0:y1, x0:x1]
+    if roi.size == 0:
+        return np.empty((0, 2), dtype=np.float32)
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(
+        gray,
+        BOX_CORNER_EDGE_LOW_THRESHOLD,
+        BOX_CORNER_EDGE_HIGH_THRESHOLD
+    )
+    feature_mask = cv2.dilate(
+        edges,
+        np.ones((5, 5), dtype=np.uint8),
+        iterations=1
+    )
+
+    features = cv2.goodFeaturesToTrack(
+        gray,
+        maxCorners=BOX_CORNER_MAX_FEATURES,
+        qualityLevel=BOX_CORNER_QUALITY_LEVEL,
+        minDistance=BOX_CORNER_MIN_DISTANCE,
+        mask=feature_mask,
+        blockSize=5,
+        useHarrisDetector=False
+    )
+
+    if features is None:
+        return np.empty((0, 2), dtype=np.float32)
+
+    points = features.reshape(-1, 2)
+    points[:, 0] += x0
+    points[:, 1] += y0
+    return points.astype(np.float32)
+
+
+def match_projected_box_corners(image, box_settings, calibration, pose,
+                                colour_candidates):
+    """Match detected 2D image features to predicted 3D cuboid vertices.
+
+    The initial ArUco pose predicts where each physical cuboid vertex
+    should appear. Detected image features close to those predictions
+    are assigned one-to-one. RANSAC later rejects incorrect assignments.
+    """
+
+    expected_centre = project_world_point(
+        box_settings["centre"], pose, calibration
+    )
+    if not colour_candidates:
+        return None
+
+    distances = [
+        np.linalg.norm(item["centre_px"] - expected_centre)
+        for item in colour_candidates
+    ]
+    best_index = int(np.argmin(distances))
+    if distances[best_index] > MAX_BOX_MATCH_DISTANCE_PIXELS:
+        return None
+
+    region = colour_candidates.pop(best_index)
+    candidates = detect_box_corner_candidates(
+        image, region["bounding_box"]
+    )
+    if len(candidates) == 0:
+        return None
+
+    world_corners = get_box_world_corners(box_settings)
+    projected, _ = cv2.projectPoints(
+        world_corners,
+        pose["rvec"], pose["t"],
+        calibration["K"], calibration["distortion"]
+    )
+    projected = projected.reshape(-1, 2)
+
+    camera_coordinates = (pose["R"] @ world_corners.T + pose["t"]).T
+    image_height, image_width = image.shape[:2]
+
+    possible_matches = []
+    for corner_index, predicted in enumerate(projected):
+        if camera_coordinates[corner_index, 2] <= 0:
+            continue
+        if not (0 <= predicted[0] < image_width and
+                0 <= predicted[1] < image_height):
+            continue
+
+        for candidate_index, observed in enumerate(candidates):
+            distance = float(np.linalg.norm(predicted - observed))
+            if distance <= BOX_CORNER_SEARCH_RADIUS:
+                possible_matches.append(
+                    (distance, corner_index, candidate_index)
+                )
+
+    # Greedy one-to-one assignment, starting with the closest matches.
+    possible_matches.sort(key=lambda item: item[0])
+    used_world = set()
+    used_image = set()
+    matched_world = []
+    matched_image = []
+    match_details = []
+
+    for distance, corner_index, candidate_index in possible_matches:
+        if corner_index in used_world or candidate_index in used_image:
+            continue
+        used_world.add(corner_index)
+        used_image.add(candidate_index)
+        matched_world.append(world_corners[corner_index])
+        matched_image.append(candidates[candidate_index])
+        match_details.append((corner_index, candidates[candidate_index], distance))
+
+    if not matched_world:
+        return None
+
+    return {
+        "object_points": np.asarray(matched_world, dtype=np.float32),
+        "image_points": np.asarray(matched_image, dtype=np.float32),
+        "details": match_details,
+    }
+
+
+def refine_pose_with_box_corners(camera_name, image, calibration, pose):
+    """Refine the ArUco-derived pose using known cuboid corner geometry."""
+
+    if not USE_COLOURED_BOXES or not BOXES:
+        print(f"{camera_name}: no configured cuboids to add to pose estimation.")
+        return pose
+
+    candidates_by_colour = {}
+    for box_settings in BOXES.values():
+        colour_name = box_settings["colour"].lower()
+        if colour_name not in candidates_by_colour:
+            candidates_by_colour[colour_name], _ = detect_colour_regions(
+                image, colour_name
+            )
+
+    box_object = []
+    box_image = []
+    matched_count = 0
+
+    print(f"\n{camera_name}: MATCHING CUBOID CORNERS FOR POSE REFINEMENT")
+    for box_name, box_settings in BOXES.items():
+        colour_name = box_settings["colour"].lower()
+        match = match_projected_box_corners(
+            image,
+            box_settings,
+            calibration,
+            pose,
+            candidates_by_colour[colour_name]
+        )
+        if match is None:
+            print(f"  {box_name}: no reliable corner matches found.")
+            continue
+
+        count = len(match["object_points"])
+        matched_count += count
+        box_object.extend(match["object_points"])
+        box_image.extend(match["image_points"])
+        print(f"  {box_name}: {count} candidate 3D-to-2D corner matches.")
+
+    pose["box_corner_matches"] = matched_count
+    pose["box_corner_inliers"] = 0
+
+    if matched_count < MIN_BOX_CORNERS_FOR_REFINEMENT:
+        print("No usable cuboid corners found; retaining ArUco-only pose.")
+        return pose
+
+    box_object = np.asarray(box_object, dtype=np.float32).reshape(-1, 3)
+    box_image = np.asarray(box_image, dtype=np.float32).reshape(-1, 2)
+
+    # Include the trusted ArUco RANSAC inliers and the candidate cuboid
+    # correspondences. The second RANSAC pass can reject bad box matches.
+    combined_object = np.vstack((
+        pose["aruco_inlier_object_points"], box_object
+    )).astype(np.float32)
+    combined_image = np.vstack((
+        pose["aruco_inlier_image_points"], box_image
+    )).astype(np.float32)
+
+    success, rvec, tvec, inliers = cv2.solvePnPRansac(
+        combined_object,
+        combined_image,
+        calibration["K"],
+        calibration["distortion"],
+        iterationsCount=RANSAC_ITERATIONS,
+        reprojectionError=RANSAC_REPROJECTION_ERROR,
+        confidence=RANSAC_CONFIDENCE,
+        flags=cv2.SOLVEPNP_ITERATIVE
+    )
+
+    if not success or inliers is None:
+        print("Combined ArUco + cuboid RANSAC failed; retaining ArUco-only pose.")
+        return pose
+
+    inlier_indices = inliers.ravel()
+    inlier_object = combined_object[inlier_indices]
+    inlier_image = combined_image[inlier_indices]
+
+    if hasattr(cv2, "solvePnPRefineLM"):
+        rvec, tvec = cv2.solvePnPRefineLM(
+            inlier_object, inlier_image,
+            calibration["K"], calibration["distortion"],
+            rvec, tvec
+        )
+
+    R, _ = cv2.Rodrigues(rvec)
+    camera_position = -R.T @ tvec
 
     projected, _ = cv2.projectPoints(
+        combined_object, rvec, tvec,
+        calibration["K"], calibration["distortion"]
+    )
+    projected = projected.reshape(-1, 2)
+    errors = np.linalg.norm(combined_image - projected, axis=1)
+    all_rms = float(np.sqrt(np.mean(errors ** 2)))
 
-        object_points,
+    inlier_projected, _ = cv2.projectPoints(
+        inlier_object, rvec, tvec,
+        calibration["K"], calibration["distortion"]
+    )
+    inlier_projected = inlier_projected.reshape(-1, 2)
+    inlier_errors = np.linalg.norm(inlier_image - inlier_projected, axis=1)
+    inlier_rms = float(np.sqrt(np.mean(inlier_errors ** 2)))
 
-        rvec,
+    # The last entries in the combined arrays are cuboid correspondences.
+    box_inlier_count = int(np.sum(inlier_indices >= len(pose["aruco_inlier_object_points"])))
 
-        tvec,
+    pose.update({
+        "R": R,
+        "rvec": rvec,
+        "t": tvec,
+        "camera_position": camera_position,
+        "reprojection_rms_all": all_rms,
+        "reprojection_rms_inliers": inlier_rms,
+        "box_corner_matches": matched_count,
+        "box_corner_inliers": box_inlier_count,
+        "combined_inlier_indices": inlier_indices,
+    })
 
-        K,
+    print("Combined pose refinement:")
+    print(f"  Cuboid corner matches: {matched_count}")
+    print(f"  Cuboid corners retained by RANSAC: {box_inlier_count}")
+    print("  Updated camera position (m):",
+          np.round(camera_position.ravel(), 4))
+    print(f"  Combined inlier RMS: {inlier_rms:.3f} pixels")
 
-        distortion
+    return pose
 
+
+def project_world_point(point_3d, pose, calibration):
+    """Project one known room-coordinate point into the camera image."""
+
+    projected, _ = cv2.projectPoints(
+        np.asarray(point_3d, dtype=np.float32).reshape(1, 3),
+        pose["rvec"], pose["t"],
+        calibration["K"], calibration["distortion"]
+    )
+    return projected.reshape(2)
+
+
+def draw_projected_box(
+    image, box_name, box_settings, calibration, pose, colour
+):
+    """Project the known 3D box corners into the camera image."""
+
+    world_corners = get_box_world_corners(box_settings)
+
+    projected, _ = cv2.projectPoints(
+        world_corners,
+        pose["rvec"],
+        pose["t"],
+        calibration["K"],
+        calibration["distortion"]
     )
 
     projected = projected.reshape(-1, 2)
+    projected_int = np.round(projected).astype(int)
 
-    errors = np.linalg.norm(
-        image_points - projected,
-        axis=1
+    # Determine which projected corners are in front of the camera.
+    camera_coordinates = (
+        pose["R"] @ world_corners.T + pose["t"]
+    ).T
+    in_front = camera_coordinates[:, 2] > 0
+
+    # Twelve cuboid edges, using the eight corner indices above.
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7)
+    ]
+
+    for start, end in edges:
+        if in_front[start] and in_front[end]:
+            cv2.line(
+                image,
+                tuple(projected_int[start]),
+                tuple(projected_int[end]),
+                colour,
+                2
+            )
+
+    for index, point in enumerate(projected_int):
+        if in_front[index]:
+            cv2.circle(image, tuple(point), 4, colour, -1)
+            cv2.putText(
+                image,
+                str(index),
+                (point[0] + 5, point[1] - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                colour,
+                1
+            )
+
+    centre = np.asarray(box_settings["centre"], dtype=float)
+    centre_projected, _ = cv2.projectPoints(
+        centre.reshape(1, 3).astype(np.float32),
+        pose["rvec"],
+        pose["t"],
+        calibration["K"],
+        calibration["distortion"]
     )
 
-    all_points_rms = np.sqrt(
-        np.mean(errors ** 2)
+    centre_px = tuple(
+        np.round(centre_projected.reshape(2)).astype(int)
     )
 
-
-    # Calculate RMS using only RANSAC inliers.
-
-    inlier_projected, _ = cv2.projectPoints(
-
-        inlier_object_points,
-
-        rvec,
-
-        tvec,
-
-        K,
-
-        distortion
-
-    )
-
-    inlier_projected = inlier_projected.reshape(-1, 2)
-
-    inlier_errors = np.linalg.norm(
-        inlier_image_points - inlier_projected,
-        axis=1
-    )
-
-    inlier_rms = np.sqrt(
-        np.mean(inlier_errors ** 2)
-    )
-
-
-    # --------------------------------------------------------
-    # COMPARE WITH MEASURED CAMERA POSITION
-    # --------------------------------------------------------
-
-    known_position = settings["known_position"]
-
-    position_difference = (
-        camera_position.ravel() - known_position
-    )
-
-
-    # --------------------------------------------------------
-    # PRINT RESULTS
-    # --------------------------------------------------------
-
-    print("\nCAMERA POSE RESULTS")
-
-    print("-" * 45)
-
-    print(
-        f"RMS error, all detected corners: "
-        f"{all_points_rms:.3f} pixels"
-    )
-
-    print(
-        f"RMS error, RANSAC inliers: "
-        f"{inlier_rms:.3f} pixels"
-    )
-
-    print("\nEstimated camera position (m):")
-
-    print(
-        np.round(camera_position.ravel(), 4)
-    )
-
-    print("\nMeasured camera position (m):")
-
-    print(known_position)
-
-    print("\nEstimated minus measured (m):")
-
-    print(
-        np.round(position_difference, 4)
-    )
-
-    print("\nRotation matrix R:")
-
-    print(R)
-
-    print("\nTranslation vector t:")
-
-    print(tvec.ravel())
-
-
-    # --------------------------------------------------------
-    # DRAW DETECTED MARKERS AND CAMERA AXES
-    # --------------------------------------------------------
-
-    display_image = image.copy()
-
-    cv2.aruco.drawDetectedMarkers(
-        display_image,
-        corners,
-        ids
-    )
-
-    cv2.drawFrameAxes(
-        display_image,
-        K,
-        distortion,
-        rvec,
-        tvec,
-        0.25
-    )
-
-
-    check_image = output_file.with_name(
-        output_file.stem + "_check.jpg"
-    )
-
-    cv2.imwrite(
-        str(check_image),
-        display_image
-    )
-
-
-    # --------------------------------------------------------
-    # SAVE CAMERA POSE
-    # --------------------------------------------------------
-
-    np.savez(
-
-        output_file,
-
-        R=R,
-
-        rvec=rvec,
-
-        t=tvec,
-
-        camera_position=camera_position,
-
-        known_position=known_position,
-
-        position_difference=position_difference,
-
-        reprojection_rms_all=all_points_rms,
-
-        reprojection_rms_inliers=inlier_rms,
-
-        marker_ids=np.array(used_markers),
-
-        inlier_indices=inlier_indices,
-
-        calibration_file=str(calibration_file),
-
-        image_file=str(image_file),
-
-        room_dimensions=ROOM_DIMENSIONS,
-
-        marker_size=MARKER_SIZE
-
-    )
-
-
-    print("\nPose saved to:", output_file)
-
-    print("Visual check saved to:", check_image)
-
-
-    # --------------------------------------------------------
-    # QUALITY WARNING
-    # --------------------------------------------------------
-
-    if inlier_rms > 5:
-
-        print("\nWARNING: Reprojection error is high.")
-
-        print("Do not use this camera pose for measurements yet.")
-
-        print(
-            "Check marker centre coordinates, marker planes, "
-            "and physical corner ordering."
+    if (pose["R"] @ centre.reshape(3, 1) + pose["t"])[2, 0] > 0:
+        cv2.drawMarker(
+            image,
+            centre_px,
+            colour,
+            cv2.MARKER_CROSS,
+            18,
+            2
         )
 
-    elif inlier_rms > 2:
+    return projected, in_front
 
-        print("\nNOTE: Reprojection error should be investigated.")
 
+def process_coloured_boxes(
+    camera_name, image, calibration, pose, output_stem
+):
+    """Detect configured coloured boxes and compare with projected geometry."""
+
+    display = image.copy()
+    detection_records = []
+
+    if not USE_COLOURED_BOXES:
+        print(f"{camera_name}: coloured-box detection disabled.")
+        return display, detection_records
+
+    if not BOXES:
+        print(
+            f"{camera_name}: no boxes configured. "
+            "Add measured boxes in Section 1."
+        )
+        return display, detection_records
+
+    print(f"\\n{camera_name}: COLOURED BOX DETECTION")
+    print("-" * 50)
+
+    # Detect each colour once. Multiple boxes of the same colour can then
+    # be assigned to their predicted image positions without reusing blobs.
+    candidates_by_colour = {}
+    for box_settings in BOXES.values():
+        colour_name = box_settings["colour"].lower()
+        if colour_name not in candidates_by_colour:
+            candidates_by_colour[colour_name], _ = detect_colour_regions(
+                image, colour_name
+            )
+
+    drawing_colours = {
+        "red": (0, 0, 255),
+        "orange": (0, 140, 255),
+        "green": (0, 200, 0),
+        "blue": (255, 100, 0),
+        "yellow": (0, 255, 255),
+    }
+
+    for box_name, box_settings in BOXES.items():
+        colour_name = box_settings["colour"].lower()
+        drawing_colour = drawing_colours[colour_name]
+
+        expected_centre_px = project_world_point(
+            box_settings["centre"], pose, calibration
+        )
+
+        candidates = candidates_by_colour[colour_name]
+        detected = None
+
+        if candidates:
+            distances = [
+                np.linalg.norm(
+                    candidate["centre_px"] - expected_centre_px
+                )
+                for candidate in candidates
+            ]
+            best_index = int(np.argmin(distances))
+            best_distance = float(distances[best_index])
+
+            if best_distance <= MAX_BOX_MATCH_DISTANCE_PIXELS:
+                detected = candidates.pop(best_index)
+
+        if detected is None:
+            print(
+                f"{box_name}: no suitable {colour_name} region found "
+                "near its predicted image location."
+            )
+            detection_records.append({
+                "name": box_name,
+                "detected": False,
+                "centre_px": np.array([np.nan, np.nan]),
+                "bounding_box": np.array([-1, -1, -1, -1]),
+                "area_px": np.nan,
+                "expected_centre_px": expected_centre_px,
+            })
+        else:
+            x, y, width, height = detected["bounding_box"]
+            cx, cy = detected["centre_px"]
+
+            cv2.rectangle(
+                display, (x, y), (x + width, y + height),
+                drawing_colour, 2
+            )
+            cv2.circle(
+                display, (int(round(cx)), int(round(cy))),
+                5, drawing_colour, -1
+            )
+            cv2.putText(
+                display,
+                f"{box_name} ({colour_name})",
+                (x, max(20, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6, drawing_colour, 2
+            )
+
+            centre_offset = np.linalg.norm(
+                detected["centre_px"] - expected_centre_px
+            )
+            print(
+                f"{box_name}: detected at image centre "
+                f"({cx:.1f}, {cy:.1f}) pixels; "
+                f"area = {detected['area_px']:.0f} pixels; "
+                f"offset from projected box centre = "
+                f"{centre_offset:.1f} pixels."
+            )
+
+            detection_records.append({
+                "name": box_name,
+                "detected": True,
+                "centre_px": detected["centre_px"],
+                "bounding_box": np.array(detected["bounding_box"]),
+                "area_px": detected["area_px"],
+                "expected_centre_px": expected_centre_px,
+            })
+
+        if DRAW_PROJECTED_BOX_GEOMETRY:
+            draw_projected_box(
+                display, box_name, box_settings,
+                calibration, pose, drawing_colour
+            )
+
+    return display, detection_records
+
+
+# ============================================================
+# SECTION 6: CAMERA IMAGE PROCESSING AND SAVING
+# ============================================================
+
+def save_camera_pose(camera_name, settings, pose, calibration_file):
+    """Save the estimated camera pose and associated quality information."""
+
+    pose_file = Path(settings["pose_file"])
+    pose_file.parent.mkdir(parents=True, exist_ok=True)
+
+    np.savez(
+        str(pose_file),
+        R=pose["R"],
+        rvec=pose["rvec"],
+        t=pose["t"],
+        camera_position=pose["camera_position"],
+        reprojection_rms_all=pose["reprojection_rms_all"],
+        reprojection_rms_inliers=pose["reprojection_rms_inliers"],
+        marker_ids=pose["marker_ids"],
+        inlier_indices=pose["inlier_indices"],
+        aruco_object_points=pose.get("aruco_object_points", np.empty((0, 3))),
+        aruco_image_points=pose.get("aruco_image_points", np.empty((0, 2))),
+        aruco_inlier_object_points=pose.get("aruco_inlier_object_points", np.empty((0, 3))),
+        aruco_inlier_image_points=pose.get("aruco_inlier_image_points", np.empty((0, 2))),
+        box_corner_matches=pose.get("box_corner_matches", 0),
+        box_corner_inliers=pose.get("box_corner_inliers", 0),
+        calibration_file=str(calibration_file),
+        reference_image=str(settings["reference_image"]),
+        room_dimensions=ROOM_DIMENSIONS,
+        marker_size=MARKER_SIZE
+    )
+
+    print("Camera pose saved:", pose_file)
+
+
+def save_box_detections(camera_name, settings, detection_records):
+    """Save 2D colour detections for later inspection."""
+
+    output_file = Path(settings["pose_file"]).with_name(
+        Path(settings["pose_file"]).stem + "_box_detections.npz"
+    )
+
+    names = np.array([record["name"] for record in detection_records])
+    detected = np.array(
+        [record["detected"] for record in detection_records],
+        dtype=bool
+    )
+
+    centres = np.array(
+        [record["centre_px"] for record in detection_records],
+        dtype=float
+    ).reshape(-1, 2)
+
+    bounding_boxes = np.array(
+        [record["bounding_box"] for record in detection_records],
+        dtype=int
+    ).reshape(-1, 4)
+
+    areas = np.array(
+        [record["area_px"] for record in detection_records],
+        dtype=float
+    )
+
+    expected_centres = np.array(
+        [record.get("expected_centre_px", [np.nan, np.nan])
+         for record in detection_records],
+        dtype=float
+    ).reshape(-1, 2)
+
+    np.savez(
+        str(output_file),
+        box_names=names,
+        detected=detected,
+        centres_px=centres,
+        bounding_boxes_px=bounding_boxes,
+        contour_areas_px=areas,
+        expected_centres_px=expected_centres
+    )
+
+    print("Box detection results saved:", output_file)
+
+
+def process_camera(camera_name, settings):
+    """Run calibration loading, pose estimation and box detection for one camera."""
+
+    print("\n" + "#" * 70)
+    print(camera_name.upper())
+    print("#" * 70)
+
+    calibration = load_intrinsic_calibration(camera_name, settings)
+
+    image_file = Path(settings["reference_image"])
+    if not image_file.exists():
+        raise FileNotFoundError(
+            f"{camera_name}: reference image not found:\n{image_file}"
+        )
+
+    image = cv2.imread(str(image_file))
+    if image is None:
+        raise RuntimeError(
+            f"{camera_name}: could not read reference image."
+        )
+
+    image_height, image_width = image.shape[:2]
+
+    if (
+        image_width != calibration["image_width"]
+        or image_height != calibration["image_height"]
+    ):
+        raise ValueError(
+            f"{camera_name}: reference image resolution does not match "
+            "the intrinsic calibration.\n"
+            f"Reference image: {image_width} x {image_height}\n"
+            f"Calibration: {calibration['image_width']} x "
+            f"{calibration['image_height']}"
+        )
+
+    if USE_ARUCO:
+        pose = estimate_camera_pose(
+            camera_name, settings, calibration, image
+        )
+        # ArUco supplies the initial pose. Known cuboid corners are then
+        # matched in the image and used as additional pose constraints.
+        pose = refine_pose_with_box_corners(
+            camera_name, image, calibration, pose
+        )
+        save_camera_pose(
+            camera_name, settings, pose, settings["calibration_file"]
+        )
     else:
+        pose = load_existing_pose(camera_name, settings["pose_file"])
+        print(f"{camera_name}: loaded previously saved camera pose.")
+        print("NOTE: no new pose estimation is performed when USE_ARUCO=False.")
 
-        print("\nReprojection error is below 2 pixels.")
+    # Run colour segmentation on the untouched photograph so that
+    # drawn ArUco corners/axes cannot contaminate the colour masks.
+    diagnostic, detection_records = process_coloured_boxes(
+        camera_name,
+        image.copy(),
+        calibration,
+        pose,
+        Path(settings["pose_file"]).stem
+    )
+
+    if USE_ARUCO:
+        detector = cv2.aruco.ArucoDetector(
+            get_aruco_dictionary(),
+            cv2.aruco.DetectorParameters()
+        )
+        corners, ids, _ = detector.detectMarkers(image)
+
+        if ids is not None:
+            cv2.aruco.drawDetectedMarkers(diagnostic, corners, ids)
+
+        cv2.drawFrameAxes(
+            diagnostic,
+            calibration["K"],
+            calibration["distortion"],
+            pose["rvec"],
+            pose["t"],
+            CAMERA_AXIS_LENGTH
+        )
+
+        # Save explicit corner numbering diagnostic.
+        corner_diagnostic = image.copy()
+
+        if ids is not None:
+            for marker_corners, marker_id_array in zip(corners, ids):
+                marker_id = int(marker_id_array[0])
+                points = marker_corners.reshape(4, 2).astype(int)
+
+                for corner_number, point in enumerate(points):
+                    px, py = point
+                    cv2.circle(
+                        corner_diagnostic, (px, py), 7, (0, 0, 255), -1
+                    )
+                    cv2.putText(
+                        corner_diagnostic,
+                        f"{marker_id}:{corner_number}",
+                        (px + 8, py - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (0, 0, 255),
+                        2
+                    )
+
+        corner_file = Path(settings["pose_file"]).with_name(
+            Path(settings["pose_file"]).stem + "_corner_indices.jpg"
+        )
+        cv2.imwrite(str(corner_file), corner_diagnostic)
+        print("ArUco corner diagnostic saved:", corner_file)
+
+    save_box_detections(camera_name, settings, detection_records)
+
+    if SAVE_DIAGNOSTIC_IMAGES:
+        check_image = Path(settings["pose_file"]).with_name(
+            Path(settings["pose_file"]).stem + "_environment_check.jpg"
+        )
+        cv2.imwrite(str(check_image), diagnostic)
+        print("Environment diagnostic saved:", check_image)
+
+    rms = float(pose["reprojection_rms_inliers"])
+
+    if rms > POSE_RMS_WARNING_THRESHOLD:
+        print("\nWARNING: Camera-pose reprojection error is high.")
+        print("Do not use this pose for accurate measurements yet.")
+    elif rms > POSE_RMS_NOTE_THRESHOLD:
+        print("\nNOTE: Investigate the camera-pose reprojection error.")
+    else:
+        print("\nCamera-pose reprojection error is below 2 pixels.")
+
+    return pose
 
 
 # ============================================================
-# 9. RUN BOTH CAMERAS
+# SECTION 7: RUN THE ENVIRONMENT / CAMERA-POSE SCRIPT
 # ============================================================
 
-if __name__ == "__main__":
-
-    print("=" * 65)
-
-    print("TWO-CAMERA POSE ESTIMATION")
-
-    print("=" * 65)
+def main():
+    print("=" * 70)
+    print("EXPERIMENTAL ENVIRONMENT / CAMERA-POSE PROCESSING")
+    print("=" * 70)
 
     check_configuration()
 
-    print("\nUsing measured room coordinates.")
-
-    print("Known ArUco IDs:", list(MARKER_CENTRES.keys()))
-
+    results = {}
+    errors = {}
 
     for camera_name, settings in CAMERAS.items():
-
         try:
-
-            estimate_camera_pose(
-                camera_name,
-                settings
+            results[camera_name] = process_camera(
+                camera_name, settings
             )
-
         except Exception as error:
+            errors[camera_name] = str(error)
+            print(f"\nERROR — {camera_name}: {error}")
 
+    print("\n" + "=" * 70)
+    print("CALIBRATION SUMMARY")
+    print("=" * 70)
+
+    for camera_name in CAMERAS:
+        if camera_name in results:
+            pose = results[camera_name]
+            print(f"\n{camera_name}: completed")
             print(
-                f"\nERROR — {camera_name}: {error}"
+                "  Estimated camera position (m):",
+                np.round(pose["camera_position"].ravel(), 4)
             )
+            print(
+                "  Inlier reprojection RMS:",
+                f"{pose['reprojection_rms_inliers']:.3f} pixels"
+            )
+            print(
+                "  Cuboid corner matches / RANSAC inliers:",
+                pose.get("box_corner_matches", 0), "/",
+                pose.get("box_corner_inliers", 0)
+            )
+        else:
+            print(f"\n{camera_name}: FAILED")
+            print("  Reason:", errors[camera_name])
+
+    if len(results) == len(CAMERAS):
+        print("\nAll configured cameras processed successfully.")
+    else:
+        print(
+            "\nOne or more cameras failed. Resolve the reported errors "
+            "before using the calibration for 3D measurements."
+        )
+
+    print("\nCalibration script finished.")
 
 
-    print("\n" + "=" * 65)
-
-    print("CAMERA POSE ESTIMATION FINISHED")
-
-    print("=" * 65)
+if __name__ == "__main__":
+    main()
