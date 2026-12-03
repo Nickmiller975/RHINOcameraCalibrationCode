@@ -1,370 +1,313 @@
-# RHINOcameraCalibrationCode
-Camera codes for synchronisation and 3D reconstruction
-
 # -*- coding: utf-8 -*-
 """
-01_camera_calibration.py
+01_camera_intrinsic_calibration.py
+
+CAMERA INTRINSIC CALIBRATION ONLY
 
 Purpose:
-    Perform INTRINSIC calibration of camera 2 using checkerboard
-    photographs taken at multiple positions and orientations.
+    Calibrate each camera from checkerboard photographs and save its
+    intrinsic parameters (camera matrix and lens-distortion coefficients).
 
-IMPORTANT:
-    This calibration is independent of the physical experimental
-    location.
+This script is deliberately separate from the environment / camera-pose
+script. You can modify or improve the checkerboard calibration later
+without changing the ArUco, room-geometry or coloured-box processing.
 
-    The resulting intrinsic parameters can be reused in different
-    experimental spaces, provided the camera's optical configuration
-    and image resolution remain unchanged.
-
-Outputs:
-    - Camera matrix K
-    - Lens distortion coefficients
-    - Image resolution
-    - OpenCV RMS calibration error
-    - Overall RMS reprojection error
-    - Per-image RMS reprojection errors
-    - Checkerboard information
-    - Saved reusable intrinsic calibration file
-
-    Camera position and orientation in the experimental coordinate
-    system must be established separately.
+Edit the USER CONFIGURATION section only for normal use.
 """
 
 import cv2
 import numpy as np
 from pathlib import Path
 
-# ============================================================
-# SETTINGS
-# ============================================================
 
-# Number of INTERNAL checkerboard corners:
+# ####################################################################
+# SECTION 1: USER CONFIGURATION
+# CHANGE EXPERIMENTAL PARAMETERS HERE
+# ####################################################################
+
+BASE_FOLDER = Path(__file__).resolve().parent
+
+# Checkerboard dimensions are the number of INTERNAL corners:
+# (columns, rows), not the number of black/white squares.
 CHECKERBOARD = (8, 6)
+CHECKERBOARD_SQUARE_SIZE = 0.024  # metres
 
-# Width of one checkerboard square, in metres.
-SQUARE_SIZE = 0.024  # 24 mm
+MIN_CALIBRATION_IMAGES = 10
+SHOW_CHECKERBOARD_DETECTIONS = False
 
-# Minimum number of successful calibration images.
-MIN_IMAGES = 10
+CORNER_REFINEMENT_WINDOW = (11, 11)
+CORNER_REFINEMENT_MAX_ITERATIONS = 30
+CORNER_REFINEMENT_EPSILON = 0.001
 
-# ============================================================
-# CAMERA 2 SETTINGS
-# ============================================================
+# Reprojection RMS warning thresholds, in pixels.
+INTRINSIC_RMS_NOTE_THRESHOLD = 1.0
+INTRINSIC_RMS_WARNING_THRESHOLD = 5.0
 
-IMAGE_FOLDER = Path(
-    r"C:\Users\jpmil\OneDrive\Documents\4th Year\calibration_checkerboard_images\calibration_images_camera2"
-)
+# Add/change the image folder and output file independently for each camera.
+CAMERAS = {
+    "Camera 1": {
+        "image_folder": None,  # Enter Camera 1 checkerboard folder to calibrate it.
+        "output_file": BASE_FOLDER / "camera1_intrinsic_calibration.npz",
+    },
+    "Camera 2": {
+        "image_folder": Path(
+            r"C:\Users\jpmil\OneDrive\Documents\4th Year"
+            r"\calibration_checkerboard_images"
+            r"\calibration_images_camera2"
+        ),
+        "output_file": BASE_FOLDER / "camera2_intrinsic_calibration.npz",
+    },
+}
 
-OUTPUT_FILE = Path(
-    r"C:\Users\jpmil\OneDrive\Documents\4th Year\mvus-master\camera2_intrinsic_calibration.npz"
-)
 
-# ============================================================
-# FIND CALIBRATION IMAGES
-# ============================================================
+# ####################################################################
+# DO NOT NORMALLY CHANGE CODE BELOW THIS LINE
+# ####################################################################
 
-if not IMAGE_FOLDER.is_dir():
-    raise FileNotFoundError(
-        f"Calibration folder does not exist:\n{IMAGE_FOLDER}"
+def calibrate_camera_intrinsics(camera_name, settings):
+    """
+    Calibrate a camera using checkerboard images.
+
+    Returns the calibration data. If no calibration folder is configured,
+    the existing intrinsic calibration file is loaded instead.
+    """
+
+    calibration_file = Path(settings["output_file"])
+    calibration_folder = settings["image_folder"]
+
+    # No checkerboard folder: use the existing calibration.
+    if calibration_folder is None:
+        if not calibration_file.exists():
+            raise FileNotFoundError(
+                f"{camera_name}: intrinsic calibration file not found:\n"
+                f"{calibration_file}\n"
+                "Either provide a checkerboard folder in Section 1 "
+                "or create the calibration file first."
+            )
+
+        print(f"\n{camera_name}: loading existing intrinsic calibration.")
+        with np.load(calibration_file) as data:
+            return {
+                "K": data["K"],
+                "distortion": data["distortion"],
+                "image_width": int(data["image_width"]),
+                "image_height": int(data["image_height"]),
+            }
+
+    calibration_folder = Path(calibration_folder)
+
+    if not calibration_folder.is_dir():
+        raise FileNotFoundError(
+            f"{camera_name}: checkerboard folder does not exist:\n"
+            f"{calibration_folder}"
+        )
+
+    image_files = []
+    for extension in ("*.jpg", "*.jpeg", "*.png",
+                      "*.JPG", "*.JPEG", "*.PNG"):
+        image_files.extend(calibration_folder.glob(extension))
+
+    image_files = sorted(set(image_files))
+
+    print("\n" + "=" * 65)
+    print(f"{camera_name.upper()} INTRINSIC CALIBRATION")
+    print("=" * 65)
+    print("Image folder:", calibration_folder)
+    print("Found calibration images:", len(image_files))
+
+    if not image_files:
+        raise RuntimeError(
+            f"{camera_name}: no supported checkerboard images found."
+        )
+
+    object_points_single = np.zeros(
+        (CHECKERBOARD[0] * CHECKERBOARD[1], 3),
+        dtype=np.float32
     )
 
-image_files = []
+    object_points_single[:, :2] = np.mgrid[
+        0:CHECKERBOARD[0],
+        0:CHECKERBOARD[1]
+    ].T.reshape(-1, 2)
 
-for extension in (
-    "*.jpg", "*.jpeg", "*.png",
-    "*.JPG", "*.JPEG", "*.PNG"
-):
-    image_files.extend(IMAGE_FOLDER.glob(extension))
+    object_points_single *= CHECKERBOARD_SQUARE_SIZE
 
-image_files = sorted(set(image_files))
+    object_points = []
+    image_points = []
+    image_size = None
+    successful_images = []
+    failed_images = []
 
-print("=" * 55)
-print("CAMERA 2 INTRINSIC CALIBRATION")
-print("=" * 55)
+    for filename in image_files:
+        print("\nProcessing:", filename.name)
 
-print("Image folder:", IMAGE_FOLDER)
-print("Found", len(image_files), "calibration images.")
+        image = cv2.imread(str(filename))
 
-if len(image_files) == 0:
-    raise RuntimeError("No supported calibration images found.")
+        if image is None:
+            print("  Could not read image.")
+            failed_images.append(filename.name)
+            continue
 
-# ============================================================
-# CREATE CHECKERBOARD OBJECT COORDINATES
-# ============================================================
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        current_size = gray.shape[::-1]
 
-object_points_single = np.zeros(
-    (CHECKERBOARD[0] * CHECKERBOARD[1], 3),
-    dtype=np.float32
-)
+        if image_size is None:
+            image_size = current_size
+        elif current_size != image_size:
+            print("  Skipped: image resolution differs.")
+            failed_images.append(filename.name)
+            continue
 
-object_points_single[:, :2] = np.mgrid[
-    0:CHECKERBOARD[0],
-    0:CHECKERBOARD[1]
-].T.reshape(-1, 2)
+        found, corners = cv2.findChessboardCorners(
+            gray, CHECKERBOARD, None
+        )
 
-object_points_single *= SQUARE_SIZE
+        if not found:
+            print("  Checkerboard not detected.")
+            failed_images.append(filename.name)
+            continue
 
-# ============================================================
-# DETECT CHECKERBOARD CORNERS
-# ============================================================
+        criteria = (
+            cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+            CORNER_REFINEMENT_MAX_ITERATIONS,
+            CORNER_REFINEMENT_EPSILON
+        )
 
-object_points = []
-image_points = []
+        refined = cv2.cornerSubPix(
+            gray,
+            corners,
+            CORNER_REFINEMENT_WINDOW,
+            (-1, -1),
+            criteria
+        )
 
-image_size = None
+        object_points.append(object_points_single.copy())
+        image_points.append(refined)
+        successful_images.append(filename.name)
 
-successful_images = []
-failed_images = []
+        print("  Checkerboard detected.")
 
-for filename in image_files:
+        if SHOW_CHECKERBOARD_DETECTIONS:
+            display = image.copy()
+            cv2.drawChessboardCorners(
+                display, CHECKERBOARD, refined, found
+            )
+            cv2.imshow(
+                f"{camera_name} checkerboard detections", display
+            )
+            cv2.waitKey(150)
 
-    print("\nProcessing:", filename.name)
+    if SHOW_CHECKERBOARD_DETECTIONS:
+        cv2.destroyAllWindows()
 
-    image = cv2.imread(str(filename))
+    print("\nSuccessful images:", len(successful_images))
+    print("Failed/skipped images:", len(failed_images))
+    print("Image resolution:", image_size)
 
-    if image is None:
-        print("  ERROR: Could not read image.")
-        failed_images.append(filename.name)
-        continue
+    if len(object_points) < MIN_CALIBRATION_IMAGES:
+        raise RuntimeError(
+            f"{camera_name}: only {len(object_points)} usable images; "
+            f"at least {MIN_CALIBRATION_IMAGES} are required."
+        )
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    print("\nCalculating intrinsic parameters...")
 
-    current_size = gray.shape[::-1]
-
-    print("  Image dimensions:", current_size)
-
-    # All calibration images must have identical resolution.
-    if image_size is None:
-        image_size = current_size
-
-    elif current_size != image_size:
-        print("  ERROR: Image resolution differs.")
-        failed_images.append(filename.name)
-        continue
-
-    # Detect internal checkerboard corners.
-    success, corners = cv2.findChessboardCorners(
-        gray,
-        CHECKERBOARD,
+    opencv_rms, K, distortion, rvecs, tvecs = cv2.calibrateCamera(
+        object_points,
+        image_points,
+        image_size,
+        None,
         None
     )
 
-    if not success:
-        print("  Checkerboard NOT detected.")
-        failed_images.append(filename.name)
-        continue
+    total_squared_error = 0.0
+    total_points = 0
+    per_image_errors = []
 
-    # Refine corner positions to subpixel precision.
-    corners_refined = cv2.cornerSubPix(
-        gray,
-        corners,
-        (11, 11),
-        (-1, -1),
-        (
-            cv2.TERM_CRITERIA_EPS
-            + cv2.TERM_CRITERIA_MAX_ITER,
-            30,
-            0.001
+    for index in range(len(object_points)):
+        projected, _ = cv2.projectPoints(
+            object_points[index],
+            rvecs[index],
+            tvecs[index],
+            K,
+            distortion
         )
+
+        observed = image_points[index].reshape(-1, 2)
+        projected = projected.reshape(-1, 2)
+
+        squared_error = np.sum((observed - projected) ** 2)
+        number_of_points = len(observed)
+
+        per_image_errors.append(
+            np.sqrt(squared_error / number_of_points)
+        )
+
+        total_squared_error += squared_error
+        total_points += number_of_points
+
+    overall_rms = np.sqrt(total_squared_error / total_points)
+
+    print("\nOpenCV RMS calibration error:",
+          f"{opencv_rms:.4f} pixels")
+    print("Overall RMS reprojection error:",
+          f"{overall_rms:.4f} pixels")
+    print("Camera matrix K:\n", K)
+    print("Distortion coefficients:\n", distortion.ravel())
+
+    if not np.isfinite(overall_rms) or overall_rms > INTRINSIC_RMS_WARNING_THRESHOLD:
+        print("\nWARNING: Intrinsic calibration error is high.")
+    elif overall_rms > INTRINSIC_RMS_NOTE_THRESHOLD:
+        print("\nNOTE: Inspect the intrinsic calibration quality.")
+    else:
+        print("\nIntrinsic reprojection error is below 1 pixel.")
+
+    calibration_file.parent.mkdir(parents=True, exist_ok=True)
+
+    np.savez(
+        str(calibration_file),
+        K=K,
+        distortion=distortion,
+        image_width=image_size[0],
+        image_height=image_size[1],
+        checkerboard=np.array(CHECKERBOARD),
+        square_size=CHECKERBOARD_SQUARE_SIZE,
+        opencv_rms=opencv_rms,
+        reprojection_rms=overall_rms,
+        per_image_errors=np.array(per_image_errors),
+        successful_images=np.array(successful_images),
+        failed_images=np.array(failed_images),
+        calibration_type="intrinsic_only",
+        camera_id=camera_name
     )
 
-    object_points.append(object_points_single.copy())
-    image_points.append(corners_refined)
+    print("Intrinsic calibration saved:", calibration_file)
 
-    successful_images.append(filename.name)
+    return {
+        "K": K,
+        "distortion": distortion,
+        "image_width": image_size[0],
+        "image_height": image_size[1],
+    }
 
-    print("  Checkerboard detected.")
 
-    # Display detections for visual inspection.
-    display_image = image.copy()
+def main():
+    print("=" * 70)
+    print("CAMERA INTRINSIC CALIBRATION")
+    print("=" * 70)
+    print("Checkerboard:", CHECKERBOARD, "internal corners")
+    print("Square size:", CHECKERBOARD_SQUARE_SIZE, "m")
 
-    cv2.drawChessboardCorners(
-        display_image,
-        CHECKERBOARD,
-        corners_refined,
-        success
-    )
+    for camera_name, settings in CAMERAS.items():
+        try:
+            result = calibrate_camera_intrinsics(camera_name, settings)
+            print(f"\n{camera_name}: complete")
+            print("  Image size:", result["image_width"], "x", result["image_height"])
+        except Exception as error:
+            print(f"\nERROR — {camera_name}: {error}")
 
-    cv2.imshow(
-        "Camera 2 checkerboard detection",
-        display_image
-    )
+    print("\nIntrinsic calibration script finished.")
 
-    cv2.waitKey(150)
 
-cv2.destroyAllWindows()
-
-# ============================================================
-# CHECK DETECTION RESULTS
-# ============================================================
-
-print("\n" + "=" * 55)
-print("IMAGE CHECK SUMMARY")
-print("=" * 55)
-
-print("Successful detections:", len(successful_images))
-print("Failed/skipped images:", len(failed_images))
-print("Image resolution:", image_size)
-
-if len(object_points) < MIN_IMAGES:
-    raise RuntimeError(
-        f"Fewer than {MIN_IMAGES} usable checkerboard images."
-    )
-
-# ============================================================
-# INTRINSIC CAMERA CALIBRATION
-# ============================================================
-
-print("\nCalculating intrinsic camera parameters...")
-
-ret, K, distortion, rvecs, tvecs = cv2.calibrateCamera(
-    object_points,
-    image_points,
-    image_size,
-    None,
-    None
-)
-
-# ============================================================
-# CALCULATE REPROJECTION ERRORS
-# ============================================================
-
-total_squared_error = 0.0
-total_points = 0
-
-per_image_errors = []
-
-for i in range(len(object_points)):
-
-    projected_points, _ = cv2.projectPoints(
-        object_points[i],
-        rvecs[i],
-        tvecs[i],
-        K,
-        distortion
-    )
-
-    observed = image_points[i].reshape(-1, 2)
-    projected = projected_points.reshape(-1, 2)
-
-    difference = observed - projected
-
-    squared_error = np.sum(difference ** 2)
-
-    number_of_points = len(observed)
-
-    image_rms = np.sqrt(
-        squared_error / number_of_points
-    )
-
-    per_image_errors.append(image_rms)
-
-    total_squared_error += squared_error
-    total_points += number_of_points
-
-if total_points == 0:
-    raise RuntimeError("No calibration points available.")
-
-mean_error = np.sqrt(
-    total_squared_error / total_points
-)
-
-# ============================================================
-# PRINT RESULTS
-# ============================================================
-
-print("\n" + "=" * 55)
-print("CAMERA 2 INTRINSIC CALIBRATION RESULTS")
-print("=" * 55)
-
-print(f"\nOpenCV RMS calibration error: {ret:.4f} pixels")
-print(f"Overall RMS reprojection error: {mean_error:.4f} pixels")
-
-print("\nIndividual image RMS errors:")
-
-for filename, error in zip(
-    successful_images,
-    per_image_errors
-):
-    print(f"  {filename}: {error:.4f} pixels")
-
-print("\nCamera matrix K:")
-print(K)
-
-print("\nDistortion coefficients:")
-print(distortion.ravel())
-
-print("\nImage resolution (width, height):")
-print(image_size)
-
-# ============================================================
-# CALIBRATION QUALITY CHECK
-# ============================================================
-
-if not np.isfinite(mean_error) or mean_error > 5:
-
-    print("\nWARNING:")
-    print("Calibration error is unusually high.")
-    print("Inspect the checkerboard detections.")
-
-elif mean_error > 1:
-
-    print("\nNOTE:")
-    print("Reprojection error is above 1 pixel.")
-    print("Inspect individual images.")
-
-else:
-
-    print("\nReprojection error is below 1 pixel.")
-    print("Validate calibration before 3D measurements.")
-
-# ============================================================
-# SAVE REUSABLE INTRINSIC CALIBRATION
-# ============================================================
-
-OUTPUT_FILE.parent.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-np.savez(
-    str(OUTPUT_FILE),
-
-    # Intrinsic camera parameters
-    K=K,
-    distortion=distortion,
-
-    # Image properties
-    image_width=image_size[0],
-    image_height=image_size[1],
-
-    # Checkerboard information
-    checkerboard=np.array(CHECKERBOARD),
-    square_size=SQUARE_SIZE,
-
-    # Calibration quality
-    opencv_rms=ret,
-    reprojection_rms=mean_error,
-    per_image_errors=np.array(per_image_errors),
-
-    # Image records
-    successful_images=np.array(successful_images),
-    failed_images=np.array(failed_images),
-
-    # Calibration identification
-    calibration_type="intrinsic_only",
-    camera_id="camera2"
-)
-
-print("\n" + "=" * 55)
-print("CALIBRATION SAVED")
-print("=" * 55)
-
-print("\nFile:", OUTPUT_FILE)
-
-print("\nThis file contains reusable intrinsic camera parameters.")
-print("It does NOT contain the camera's experimental position")
-print("or orientation.")
-
-print("\nCamera 2 intrinsic calibration finished.")
+if __name__ == "__main__":
+    main()
