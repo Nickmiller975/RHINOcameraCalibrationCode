@@ -1,0 +1,10 @@
+# Pipeline dependencies
+# Install with:  pip install -r requirements.txt
+#
+# IMPORTANT: use opencv-contrib-python, NOT plain opencv-python.
+# The ArUco functions used by this pipeline live in the contrib package.
+
+opencv-contrib-python>=4.7.0
+numpy>=1.23
+pandas>=1.5
+matplotlib>=3.6
